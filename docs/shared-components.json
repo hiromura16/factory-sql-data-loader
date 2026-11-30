@@ -13,7 +13,7 @@
   "static/help.css": "69b592658775ab8995d47673e187a4c8f7129f5a51002550fd5a7fa35d655037",
   "static/help.js": "a1598b93ada9e6e943d87d63b5103dfdb2f4d97f0ee5e268d9483a38ed261135",
   "static/preset-editor.css": "da2829696a051efdf336432623b6cd798451335428db79a16cfe3eb4fd2d4df9",
-  "static/preset-editor.js": "3a658cc223d5dc622740569fa759d9f5a0b7a24047535163b6f4786b7ca2d603",
+  "static/preset-editor.js": "2fcb3f2c22cddc71758903cc7e4fe065e751a57faf49533941e4661eeff28da1",
   "tests/test_agent_clients.py": "af5ed954a9e26822d29daece77c77e62b3c9cae970df26d359d6914f286bddac",
   "tests/test_preset_editor.py": "81836e15a81d5a71e21f22d15f82c613bedc1a016c4eef0d5db8b7b2e3f0a1ed"
 }

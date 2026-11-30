@@ -83,6 +83,7 @@ curl -fsS &quot;$base/api/preview&quot; \
 </tbody>
 </table>
 <h2 id="プリセット編集のapi">プリセット編集のAPI</h2>
+<p>従来の <code>POST /api/presets/{identity}</code> も新規作成のみです。使用済みIDには <code>409 Conflict</code> を返します。更新は編集APIで現行の <code>revision</code> を取得し、<code>If-Match</code> を付けた <code>PUT</code> で行います。版の照合には保存日時 <code>updated_at</code> も使います。</p>
 <p>設定のみを扱うクライアントには次の操作を使えます。管理認証が有効な環境では、アプリと同じ管理権限が必要です。接続を表す値には接続IDを指定します。</p>
 <table>
 <thead>
