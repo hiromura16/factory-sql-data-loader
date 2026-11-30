@@ -11,14 +11,26 @@
   const get = (value, path) => keys(path).reduce((parent, key) => parent?.[key], value);
   const forbidden = new Set(["__proto__", "prototype", "constructor"]);
   const secrets = new Set([
-    "accesstoken", "apikey", "authorization", "bearertoken", "clientsecret", "connectionstring",
-    "keytab", "passphrase", "password", "privatekey", "refreshtoken", "saslpassword",
-    "secret", "secretaccesskey", "smbpassword", "sslkeypassword", "token", "webhooksecret",
-    "awssecretaccesskey",
+    "accesstoken", "apikey", "authorization", "bearertoken", "clientsecret",
+    "connectionstring", "keytab", "passphrase", "password", "privatekey",
+    "accesskey", "secretkey", "sessiontoken", "dbaccesstoken", "walletpassword", "tlskeypassword",
+    "sshprivatekey", "sshkeypassword", "natstoken", "opcpassword", "outputpassword", "outputtoken",
+    "refreshtoken", "saslpassword", "secret", "secretaccesskey", "smbpassword",
+    "sslkeypassword", "token", "webhooksecret", "awssecretaccesskey",
   ]);
-  const editorKey = (key) => key.toLowerCase().replace(/[^a-z0-9]/g, "");
-  const hasSecretKey = (value) => value !== null && typeof value === "object" &&
-    Object.entries(value).some(([key, entry]) => secrets.has(editorKey(key)) || hasSecretKey(entry));
+  // Python の casefold 後にASCIIだけを残す規則と合わせる。
+  const asciiFolds = new Map(Object.entries({
+    "ß": "ss", "ŉ": "n", "ſ": "s", "ǰ": "j", "ẖ": "h", "ẗ": "t",
+    "ẘ": "w", "ẙ": "y", "ẚ": "a", "ẞ": "ss", "ﬀ": "ff", "ﬁ": "fi",
+    "ﬂ": "fl", "ﬃ": "ffi", "ﬄ": "ffl", "ﬅ": "st", "ﬆ": "st",
+  }));
+  const editorKey = (key) => [...key].map((char) => asciiFolds.get(char) ?? char.toLowerCase())
+    .join("").replace(/[^a-z0-9]/g, "");
+  function hasSecretKey(value, depth = 0) {
+    if (depth > 80) return true;
+    return value !== null && typeof value === "object" && Object.entries(value)
+      .some(([key, entry]) => secrets.has(editorKey(key)) || hasSecretKey(entry, depth + 1));
+  }
 
   function set(value, path, replacement) {
     const parts = keys(path);
@@ -137,6 +149,11 @@
       '<input type="file" id="pe-import" accept="application/json,.json" hidden></div></div>' +
       '<p id="pe-message" class="pe-message" aria-live="polite" role="status" hidden></p>' +
       '<ol id="pe-issues" class="pe-issues" hidden></ol>' +
+      '<section id="pe-draft-recovery" class="pe-section" aria-labelledby="pe-draft-title" hidden>' +
+      '<h4 id="pe-draft-title">前回の未保存の下書き</h4>' +
+      '<p id="pe-draft-context"></p><div class="pe-actions">' +
+      '<button type="button" id="pe-draft-restore">下書きを復元</button>' +
+      '<button type="button" id="pe-draft-discard">下書きを破棄</button></div></section>' +
       '<fieldset id="pe-lock" class="pe-layout"><legend class="pe-visually-hidden">プリセット編集</legend>' +
       '<div class="pe-library" aria-label="プリセット一覧"><div class="pe-library-header"><h4>プリセット</h4>' +
       '<button type="button" id="pe-refresh">再読み込み</button></div>' +
@@ -193,6 +210,19 @@
       favorites: new Set(storage("localStorage", "favorite") || []),
       recent: storage("localStorage", "recent") || [],
     };
+    // 読み込み時は明示的に選ぶまで前回の下書きを上書きしない。
+    const storedDraft = storage("sessionStorage", "draft");
+    let pendingDraft = null;
+    if (storedDraft) {
+      // 旧版の未検証テキストは即時に除去し、安全な構造化モデルだけを残す。
+      if (object(storedDraft.draft) && !hasSecretKey(storedDraft)) {
+        const { rawJson: _rawJson, ...structured } = storedDraft;
+        pendingDraft = structured;
+        if (hasOwn(storedDraft, "rawJson")) storage("sessionStorage", "draft", structured);
+      } else {
+        storage("sessionStorage", "draft", null);
+      }
+    }
     let sequence = 0;
     const defaultsFor = (fields) => new Map(fields.map((field) => [field.path, field.default]));
     const defaults = defaultsFor(config.sections.flatMap((section) => section.fields));
@@ -238,10 +268,12 @@
     }
 
     function remember() {
-      if (!state.draft || !dirty() || hasSecretKey(state.draft)) {
+      if (pendingDraft) return;
+      if (!state.draft || !dirty() || hasSecretKey(state.draft) || hasSecretKey(state.original)) {
         storage("sessionStorage", "draft", null);
         return;
       }
+      // 生のJSON本文には、重複キーなど解析結果に残らない値があり得るため保管しない。
       storage("sessionStorage", "draft", {
         draft: state.draft, original: state.original, tags: state.tags, originalTags: state.originalTags,
         origin: state.origin, candidate: state.candidate, mode: state.mode,
@@ -315,8 +347,9 @@
 
     function acceptJson() {
       if (!state.rawDirty) return;
+      const parsed = fromJson(id("json").value);
       state.invalidFields.clear();
-      commit(fromJson(id("json").value), state.tags, false, false);
+      commit(parsed, state.tags, false, false);
       state.rawDirty = false;
       update();
       remember();
@@ -802,7 +835,7 @@
     }
 
     async function run(task) {
-      if (state.busy) return;
+      if (state.busy || pendingDraft) return;
       state.busy = true;
       id("lock").disabled = true;
       root.setAttribute("aria-busy", "true");
@@ -932,7 +965,9 @@
       save: async () => {
         if (state.origin?.source !== "user" || !dirty()) return;
         const spec = checkDraft();
-        const result = await request("/" + encodeURIComponent(state.origin.id), "PUT", { spec, tags: state.tags }, state.origin.revision);
+        const { id: identity, name, revision } = state.origin;
+        if (!window.confirm("保存済みの「" + name + "」（ID: " + identity + "）を上書きしますか？")) return;
+        const result = await request("/" + encodeURIComponent(identity), "PUT", { spec, tags: state.tags }, revision);
         reset(result.spec, result);
         await afterSave();
         announce(result.id + "を更新しました。");
@@ -992,7 +1027,9 @@
       "rebase-draft": () => {
         if (!state.conflict || !window.confirm("最新の保存版を基準にします。画面での編集は残ります。既存を変更するにはこの後に上書き保存してください。")) return;
         const latest = state.conflict;
-        state.origin = { id: latest.id, name: latest.name, source: latest.source, revision: latest.revision };
+        state.origin = {
+          id: latest.id, name: latest.name, source: latest.source, revision: latest.revision, updated_at: latest.updated_at,
+        };
         state.original = clone(latest.spec);
         state.originalTags = [...latest.tags];
         state.comparison = null;
@@ -1069,15 +1106,18 @@
       run(state.origin?.source === "user" ? actions.save : actions["save-copy"]);
     });
 
-    const draft = storage("sessionStorage", "draft");
-    let initial = null;
-    try {
-      initial = hooks.initial ? hooks.initial() : hooks.capture();
-    } catch {
-      // The execution form can be incomplete. The catalog remains available.
-    }
-    reset(initial, null);
-    if (draft && object(draft.draft) && !hasSecretKey(draft.draft)) {
+    function decideDraft(restore) {
+      if (!pendingDraft) return;
+      const draft = pendingDraft;
+      pendingDraft = null;
+      id("draft-recovery").hidden = true;
+      id("lock").disabled = false;
+      if (!restore) {
+        storage("sessionStorage", "draft", null);
+        announce("下書きを破棄しました。保存済みプリセットは変更されていません。");
+        if (state.active) run(refresh);
+        return;
+      }
       Object.assign(state, {
         draft: draft.draft, original: draft.original, tags: draft.tags || [], originalTags: draft.originalTags || [],
         origin: draft.origin, candidate: draft.candidate || "",
@@ -1087,10 +1127,29 @@
       id("sort").value = draft.sort || "name";
       refreshJson();
       renderForm();
+      renderDiff();
       update();
       setMode(["gui", "json", "diff"].includes(draft.mode) ? draft.mode : "gui", true);
-      announce("このタブで編集中だった下書きを復元しました。");
+      remember();
+      announce("下書きを復元しました。保存済みプリセットは変更されていません。");
+      if (state.active) run(refresh);
     }
+
+    let initial = null;
+    try {
+      initial = hooks.initial ? hooks.initial() : hooks.capture();
+    } catch {
+      // The execution form can be incomplete. The catalog remains available.
+    }
+    reset(initial, null);
+    if (pendingDraft) {
+      const name = pendingDraft.origin?.name || pendingDraft.draft.name || "新規プリセット";
+      id("draft-context").textContent = "「" + name + "」の下書きを復元するか、破棄してください。";
+      id("draft-recovery").hidden = false;
+      id("lock").disabled = true;
+    }
+    id("draft-restore").addEventListener("click", () => decideDraft(true));
+    id("draft-discard").addEventListener("click", () => decideDraft(false));
 
     return {
       activate() {
@@ -1100,6 +1159,11 @@
         }
       },
       open(value, item) {
+        if (pendingDraft) {
+          this.activate();
+          announce("先に前回の下書きを復元するか破棄してください。");
+          return true;
+        }
         if (!confirmDiscard()) return false;
         if (item?.id) {
           run(async () => {
