@@ -15,6 +15,7 @@ const state = {
   current: null,
 };
 let uid = 0;
+let editedPreview;
 const el =
   /* タグと属性からDOM要素を作る。on接頭辞はイベント登録に使い、本文はHTMLとして解釈しない。 */
   (tag, attrs = {}, text = "") => {
@@ -65,6 +66,7 @@ const action =
   });
 // 指定IDのタブと対応するナビ項目だけを選択状態にし、切替前のヘルプを閉じる。
 function tab(id) {
+  if (id !== "generate") editedPreview?.leave();
   const panels = [$("#historyList"), $("#currentJob")];
   for (const panel of panels) rememberJobPanes(panel);
   document
@@ -1016,7 +1018,9 @@ function previewResult(data) {
   $("#previewPanel").hidden = false;
   $("#previewPanel .badge").hidden = data.writes !== false;
   $("#previewNote").textContent = data.note || "接続先の処理結果";
-  $("#previewJson").textContent = JSON.stringify(data, null, 2);
+  // 時限付きの編集用ハンドルを閲覧用JSONへ混ぜない。
+  const visible = Object.fromEntries(Object.entries(data).filter(([key]) => key !== "edit"));
+  $("#previewJson").textContent = JSON.stringify(visible, null, 2);
   const area = $("#previewTable");
   area.replaceChildren();
   if (data.records?.length) {
@@ -1502,9 +1506,21 @@ async function init() {
     const id = $("#presetSelect").value;
     if (id && presetEditor.open(null, { id })) tab("presets");
   });
-  action("#preview", /* 現在のフォームを検証してプレビューに送り、生成開始とは区別して結果だけを表示する。 */ async () =>
-    previewResult(await api("/api/preview", runSpec())),
-  );
+  editedPreview = window.FactoryEditedPreview.mount($, el, readApiJson, {
+    onRun: (id) => {
+      state.current = id;
+      refreshHistory().catch((error) => notify(error.message, true));
+    },
+  });
+  action("#preview", async () => {
+    const spec = runSpec();
+    const profile = state.connections.find((item) => item.id === spec.connection_id);
+    if (Number.isSafeInteger(profile?.revision)) spec.connection_revision = profile.revision;
+    const data = await api("/api/preview", spec);
+    previewResult(data);
+    const table = [spec.sql.schema_name, spec.sql.table].filter(Boolean).join(".");
+    await editedPreview.offer(data, spec, [profile?.name, table].filter(Boolean).join(" / "));
+  });
   action("#start", /* 検証済み設定で生成を開始し、返された実行IDを保持して表示を更新する。 */ async () => {
     const run = state.info.kind === "sql"
       ? await sqlDatabaseAction("/api/runs")
@@ -1520,6 +1536,7 @@ async function init() {
   ])
     action(id, async () => {
       previewResult(await sqlDatabaseAction("/api/table/" + path));
+      await editedPreview.offer(null);
     });
   action("#newConnection", /* 現在時刻から仮IDを作り、許可種別の先頭で新規接続の編集画面を開く。保存前に通信はしない。 */ () =>
     editConnection({
