@@ -78,6 +78,7 @@ def sample(tmp_path, monkeypatch):
         {"name": "job_id", "value": "generated-job"},
         {"name": "value", "data_type": "number", "value": 5.25},
         {"name": "calculated", "data_type": "integer", "value": 1},
+        {"name": "api_token", "value": "synthetic-fixture"},
     ]
     spec = {
         "rows": 80,
@@ -140,7 +141,9 @@ def test_only_one_displayed_row_and_changed_column_written(sample, monkeypatch):
         columns[k]["primary_key"] and columns[k]["locked"] for k in ("k", "part")
     )
     assert columns["calculated"]["locked"]
+    assert columns["api_token"]["locked"]
     assert "calculated" not in receipt["rows"][0]["values"]
+    assert "api_token" not in receipt["rows"][0]["values"]
     assert "hidden-fixture-data" not in str(receipt)
     assert receipt["rows"][0]["values"]["label"] == "visible first"
     selected = plan(client, receipt, [(0, {"label": "manual text; not SQL"})])
@@ -404,7 +407,8 @@ def test_upsert_inserts_missing_update_never_does_and_races_stop(sample):
     result = post(client, "execute", {"token": operation["token"]})
     assert result.status_code == 200, result.json()
     assert result.json()["inserted"] == 1
-    assert len(state(db)) == 3 and state(db)[2][2:] == ("new value", 1, None)
+    assert len(state(db)) == 3 and state(db)[2][2:] == ("new value", 1, "generated-job")
+    assert state(db, "SELECT api_token FROM rows WHERE k=2") == [("hidden-fixture-data",)]
     operation = plan(client, receipt, [(missing, {"label": "stale add"})], "upsert")
     assert post(client, "execute", {"token": operation["token"]}).status_code == 409
     assert state(db)[2][2] == "new value"
