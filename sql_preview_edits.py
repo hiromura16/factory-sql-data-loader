@@ -38,20 +38,6 @@ PLAN_SECONDS = 120
 MAX_PENDING = 64
 MAX_BYTES = 128 * 1024
 MAX_EDIT_ROWS = 100
-LOCKED = {
-    "id",
-    "record_key",
-    "run_id",
-    "run_key",
-    "job_id",
-    "history_id",
-    "internal_id",
-    "system_id",
-    "connection_id",
-    "connection_revision",
-    "profile_id",
-    "profile_revision",
-}
 PRIVATE_COLUMN = re.compile(
     r"password|passwd|credential|secret|token|privatekey|apikey|accesskey|"
     r"connectionstring|authorization|sessionid|cookie",
@@ -264,17 +250,11 @@ def edit_type(field, column=None):
 
 
 def locked_reason(name, primary, column=None):
-    """PKと採番・計算・内部管理・機微列には編集手段を提供しない。"""
-    normal = name.casefold()
-    flattened = re.sub(r"[^a-z0-9]", "", normal)
+    """実際の主キー・自動生成列と、機微情報を保護する。"""
     if primary:
         return "主キーのため変更できません"
-    if (
-        normal in LOCKED
-        or flattened in {item.replace("_", "") for item in LOCKED}
-        or PRIVATE_COLUMN.search(flattened)
-    ):
-        return "内部管理または機微情報のため変更できません"
+    if PRIVATE_COLUMN.search(re.sub(r"[^a-z0-9]", "", name.casefold())):
+        return "機微情報のため表示・変更できません"
     if column is not None and (
         column.identity is not None
         or column.computed is not None
@@ -285,6 +265,7 @@ def locked_reason(name, primary, column=None):
                 sa.String,
                 sa.Integer,
                 sa.Numeric,
+                sa.Float,
                 sa.Boolean,
                 sa.DateTime,
                 sa.Date,
@@ -466,6 +447,15 @@ def target_database(conn, profile):
     return database
 
 
+def default_signature(default):
+    """別の接続で反映しても比較できる、DB既定値と計算式の定義を返す。"""
+    if isinstance(default, sa.Computed):
+        return ("computed", str(default.sqltext), default.persisted)
+    if isinstance(default, sa.DefaultClause):
+        return ("default", str(default.arg), default.for_update)
+    return str(default)
+
+
 def open_target(conn, profile, preview):
     """既存表と実列・実PKを検証し、入力文字列をSQL識別子に直接使わない。"""
     inspector = sa.inspect(conn)
@@ -516,7 +506,7 @@ def open_target(conn, profile, preview):
             c.nullable,
             bool(c.identity),
             bool(c.computed),
-            str(c.server_default),
+            default_signature(c.server_default),
         )
         for c in table.columns
     )
@@ -606,7 +596,7 @@ def connected(adapter, profile, *, writing=False):
 
 
 def public_values(preview, meta, values, mapping=None):
-    """鍵と編集可能列のみを返し、管理列・機微列は応答から外す。"""
+    """鍵と編集可能列のみを返し、自動生成列・機微列は応答から外す。"""
     result = {}
     for key, field in preview.fields.items():
         col = meta[key]
@@ -925,7 +915,7 @@ class EditService:
             for k, raw in row.changes.items():
                 entry = b.meta.get(k)
                 if entry is None or entry["locked"]:
-                    fail(422, "主キー・内部管理列・未登録の列は変更できません")
+                    fail(422, "主キー・読み取り専用・機微情報・未登録の列は変更できません")
                 converted = typed(raw, p.fields[k], entry, b.columns[k], profile.kind)
                 rendered = (
                     raw
@@ -944,7 +934,7 @@ class EditService:
             insert = {}
             if not found and body.mode == "upsert":
                 keys = b.rows[row.id][0]
-                # 合成した見本の鍵・許可列だけを挿入する。管理列はDBの既定値に任せる。
+                # 合成した鍵と編集対象列を挿入し、自動生成列はDBに任せる。
                 insert = {
                     b.mapping[k]: typed(
                         before[k] if entry["type"] == "json" else original[k],

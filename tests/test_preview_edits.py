@@ -37,12 +37,14 @@ def sample(tmp_path, monkeypatch):
                 label TEXT NOT NULL CHECK (label != 'constraint-rejected'),
                 active BOOLEAN, observed DATETIME, quantity NUMERIC(9,3),
                 event_date DATE, clock_time TIME, payload JSON,
-                optional TEXT, job_id TEXT,
+                optional TEXT, job_id TEXT, value FLOAT,
+                api_token TEXT DEFAULT 'hidden-fixture-data',
+                calculated INTEGER GENERATED ALWAYS AS (k + 1) VIRTUAL,
                 PRIMARY KEY(k,part)
             );
             INSERT INTO rows(k,part,label,active,payload,job_id)
-                VALUES (0,'one','visible first',1,'{}','never-display'),
-                       (1,'one','visible second',1,'{}','never-display');"""
+                VALUES (0,'one','visible first',1,'{}','job-first'),
+                       (1,'one','visible second',1,'{}','job-second');"""
         )
     app = create_app("sql", "test preview edit", database)
     from config import ConnectionProfile
@@ -73,7 +75,10 @@ def sample(tmp_path, monkeypatch):
         {"name": "clock_time", "value": "04:05:06"},
         {"name": "payload", "data_type": "json", "value": {"fixture": True}},
         {"name": "optional", "value": "generated"},
-        {"name": "job_id", "value": "unused-system-value"},
+        {"name": "job_id", "value": "generated-job"},
+        {"name": "value", "data_type": "number", "value": 5.25},
+        {"name": "calculated", "data_type": "integer", "value": 1},
+        {"name": "api_token", "value": "synthetic-fixture"},
     ]
     spec = {
         "rows": 80,
@@ -135,7 +140,11 @@ def test_only_one_displayed_row_and_changed_column_written(sample, monkeypatch):
     assert all(
         columns[k]["primary_key"] and columns[k]["locked"] for k in ("k", "part")
     )
-    assert columns["job_id"]["locked"] and "never-display" not in str(receipt)
+    assert columns["calculated"]["locked"]
+    assert columns["api_token"]["locked"]
+    assert "calculated" not in receipt["rows"][0]["values"]
+    assert "api_token" not in receipt["rows"][0]["values"]
+    assert "hidden-fixture-data" not in str(receipt)
     assert receipt["rows"][0]["values"]["label"] == "visible first"
     selected = plan(client, receipt, [(0, {"label": "manual text; not SQL"})])
     assert selected["summary"]["row_count"] == 1
@@ -148,7 +157,7 @@ def test_only_one_displayed_row_and_changed_column_written(sample, monkeypatch):
     assert result.status_code == 200, result.json()
     assert result.json()["updated"] == 1 and not result.json()["rolled_back"]
     assert state(db) == [
-        (0, "one", "manual text; not SQL", 1, "never-display"),
+        (0, "one", "manual text; not SQL", 1, "job-first"),
         before[1],
     ]
     history = client.get("/api/runs").json()["runs"]
@@ -242,14 +251,45 @@ def test_omitted_field_outside_the_sample_does_not_break_preview(sample, omitted
     assert "disabled_reason" in pv["edit"] and "preview_token" not in pv["edit"]
 
 
-def test_reject_keys_internal_invalid_types_and_unknown_rows(sample):
+def test_float_and_regular_non_key_id_columns_can_be_edited(sample):
+    client, db, spec = sample
+    receipt = baseline(client, preview(client, spec)["edit"])
+    columns = {c["key"]: c for c in receipt["columns"]}
+    assert not columns["value"]["locked"]
+    assert not columns["job_id"]["locked"]
+    changes = {"value": "87.25", "job_id": "renamed-job"}
+    operation = plan(client, receipt, [(0, changes)])
+    assert operation["summary"]["update_columns"] == ["job_id", "value"]
+    assert post(client, "execute", {"token": operation["token"]}).status_code == 200
+    assert state(db, "SELECT k, part, job_id, value, calculated FROM rows ORDER BY k") == [
+        (0, "one", "renamed-job", 87.25, 1),
+        (1, "one", "job-second", None, 2),
+    ]
+
+
+def test_schema_change_after_confirmation_is_still_rejected(sample):
+    client, db, spec = sample
+    before = state(db)
+    receipt = baseline(client, preview(client, spec)["edit"])
+    operation = plan(client, receipt, [(0, {"value": "87.25"})])
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("ALTER TABLE rows ADD COLUMN added TEXT DEFAULT 'after-plan'")
+    response = post(client, "execute", {"token": operation["token"]})
+    assert response.status_code == 409, response.json()
+    assert response.json()["detail"]["reason"] == "target_changed"
+    assert state(db) == before
+
+
+def test_reject_keys_computed_invalid_types_and_unknown_rows(sample):
     client, db, spec = sample
     before = state(db)
     receipt = baseline(client, preview(client, spec)["edit"])
     for candidate in (
         [(0, {"k": "99"})],
         [(0, {"part": "two"})],
-        [(0, {"job_id": "wrong"})],
+        [(0, {"calculated": "99"})],
+        [(0, {"api_token": "changed"})],
+        [(0, {"value": "NaN"})],
         [(0, {"quantity": "12.8751"})],
         [(0, {"active": "true"})],
         [(0, {"observed": "2026-04-01T00:00:00"})],
@@ -367,7 +407,8 @@ def test_upsert_inserts_missing_update_never_does_and_races_stop(sample):
     result = post(client, "execute", {"token": operation["token"]})
     assert result.status_code == 200, result.json()
     assert result.json()["inserted"] == 1
-    assert len(state(db)) == 3 and state(db)[2][2:] == ("new value", 1, None)
+    assert len(state(db)) == 3 and state(db)[2][2:] == ("new value", 1, "generated-job")
+    assert state(db, "SELECT api_token FROM rows WHERE k=2") == [("hidden-fixture-data",)]
     operation = plan(client, receipt, [(missing, {"label": "stale add"})], "upsert")
     assert post(client, "execute", {"token": operation["token"]}).status_code == 409
     assert state(db)[2][2] == "new value"
