@@ -264,6 +264,19 @@ def test_float_and_regular_non_key_id_columns_can_be_edited(sample):
     ]
 
 
+def test_schema_change_after_confirmation_is_still_rejected(sample):
+    client, db, spec = sample
+    before = state(db)
+    receipt = baseline(client, preview(client, spec)["edit"])
+    operation = plan(client, receipt, [(0, {"value": "87.25"})])
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("ALTER TABLE rows ADD COLUMN added TEXT DEFAULT 'after-plan'")
+    response = post(client, "execute", {"token": operation["token"]})
+    assert response.status_code == 409, response.json()
+    assert response.json()["detail"]["reason"] == "target_changed"
+    assert state(db) == before
+
+
 def test_reject_keys_computed_invalid_types_and_unknown_rows(sample):
     client, db, spec = sample
     before = state(db)

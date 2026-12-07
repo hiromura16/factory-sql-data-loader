@@ -447,6 +447,15 @@ def target_database(conn, profile):
     return database
 
 
+def default_signature(default):
+    """別の接続で反映しても比較できる、DB既定値と計算式の定義を返す。"""
+    if isinstance(default, sa.Computed):
+        return ("computed", str(default.sqltext), default.persisted)
+    if isinstance(default, sa.DefaultClause):
+        return ("default", str(default.arg), default.for_update)
+    return str(default)
+
+
 def open_target(conn, profile, preview):
     """既存表と実列・実PKを検証し、入力文字列をSQL識別子に直接使わない。"""
     inspector = sa.inspect(conn)
@@ -497,7 +506,7 @@ def open_target(conn, profile, preview):
             c.nullable,
             bool(c.identity),
             bool(c.computed),
-            str(c.server_default),
+            default_signature(c.server_default),
         )
         for c in table.columns
     )
