@@ -266,7 +266,7 @@
             const allowed = new Set(["row_changed", "row_created", "row_missing", "target_changed", "constraint_conflict"]);
             if (allowed.has(detail.reason)) counts.reason = detail.reason;
             if (Array.isArray(detail.affected_row_ids)) counts.affected_row_ids = detail.affected_row_ids
-              .slice(0, 12).filter((id) => typeof id === "string");
+              .filter((id) => typeof id === "string");
             throw Object.assign(new Error("反映結果を確認"), { status: response.status, previewCounts: counts });
           }
         }
@@ -351,7 +351,8 @@
         try { rowPayload(); return true; } catch { return false; }
       })();
       const fields = selected.reduce((total, row) => total + Object.keys(row.fields).length, 0);
-      counts.textContent = "変更 " + rows.length + "行 / 選択 " + selected.length + "行・" + fields + "セル";
+      counts.textContent = "編集可能 " + (active?.rows.length ?? 0) + "行 / 変更 " + rows.length
+        + "行 / 選択 " + selected.length + "行・" + fields + "セル";
       diff.textContent = JSON.stringify(rows, null, 2);
       stage.disabled = !valid || !active?.baselineToken || active.targetChanged
         || [...active.conflicts].some((id) => active.edits.has(id) && !active.excluded.has(id));
@@ -410,12 +411,12 @@
       cell.append(el("span", { title: caption }, "🔒 " + value), el("small", {}, caption));
     }
 
-    function editable(cell, row, column) {
+    function editable(cell, row, column, rowNumber) {
       const key = column.key, type = kind(column);
       const edit = active.edits.get(row.id)?.get(key);
       const original = row.values[key];
       let input;
-      const label = key + "（行 " + (active.rows.indexOf(row) + 1) + "）";
+      const label = key + "（行 " + rowNumber + "）";
       if (type === "choice" || type === "boolean") {
         input = el("select", { "aria-label": label });
         input.append(el("option", { value: "" }, "選択してください"));
@@ -484,12 +485,13 @@
       for (const column of active.columns) titles.append(el("th", { scope: "col" }, column.key));
       head.append(titles);
       const tbody = el("tbody");
-      for (const row of active.rows) {
+      for (const [index, row] of active.rows.entries()) {
         if (filter.checked && !active.edits.has(row.id)) continue;
         const tr = el("tr");
         if (active.conflicts.has(row.id)) tr.className = "edited-preview-conflict-table-row";
         const control = el("td");
-        const include = el("input", { type: "checkbox", "aria-label": "行 " + (active.rows.indexOf(row) + 1) + "を反映対象にする" });
+        const rowNumber = index + 1;
+        const include = el("input", { type: "checkbox", "aria-label": "行 " + rowNumber + "を反映対象にする" });
         include.checked = !active.excluded.has(row.id);
         include.addEventListener("change", () => {
           if (include.checked) active.excluded.delete(row.id);
@@ -497,7 +499,7 @@
           invalidate(); refreshSummary(); scheduleDraft();
         });
         const rowLabel = el("label", { class: "edited-preview-null" });
-        rowLabel.append(include, document.createTextNode(row.found ? " 既存" : " 未登録"));
+        rowLabel.append(include, document.createTextNode(" " + rowNumber + "行目・" + (row.found ? "既存" : "未登録")));
         control.append(rowLabel);
         if (active.conflicts.has(row.id)) control.append(el("small", {}, "この行は最新値の確認が必要です。"));
         control.append(button("行を戻す", () => {
@@ -507,7 +509,7 @@
         for (const column of active.columns) {
           const cell = el("td");
           if (column.locked || column.primary_key || active.keyColumns.includes(column.key) || SECRET.test(column.key)) locked(cell, row, column);
-          else editable(cell, row, column);
+          else editable(cell, row, column, rowNumber);
           tr.append(cell);
         }
         tbody.append(tr);
@@ -634,7 +636,7 @@
       if (!latest || begin.disabled) return;
       const candidate = latest;
       if ((active?.edits.size || pendingRestore) && !root.confirm(
-        "未保存の編集内容を破棄して、現在の見本で編集を始めますか？",
+        "未保存の編集内容を破棄して、現在の設定で編集を始めますか？",
       )) return;
       await activate(candidate);
       if (pendingRestore) {
@@ -748,10 +750,14 @@
           ? { edit, spec, target, fingerprint: null } : null;
         begin.hidden = !latest;
         const availability = get("#editPreviewAvailability");
-        availability.hidden = typeof edit?.disabled_reason !== "string";
-        availability.textContent = availability.hidden ? "" : "この見本は編集できません：" + edit.disabled_reason;
+        availability.hidden = !latest && typeof edit?.disabled_reason !== "string";
+        availability.textContent = typeof edit?.disabled_reason === "string"
+          ? "編集を開始できません：" + edit.disabled_reason : "";
         if (latest) {
-          begin.textContent = "この見本 " + edit.rows.length + "行の編集を始める（DBを読み取る）";
+          availability.textContent = "画面の見本 " + data.records.length
+            + "行 / 編集可能 " + edit.rows.length + "行（生成 " + data.rows + "行）"
+            + (edit.limit_reason ? "。 " + edit.limit_reason : "");
+          begin.textContent = edit.rows.length + "行の編集を始める（DBを読み取る）";
           begin.title = target;
           const candidate = latest;
           try { candidate.fingerprint = await fingerprint(candidate); } catch { /* 非対応なら復元せず動作する。 */ }

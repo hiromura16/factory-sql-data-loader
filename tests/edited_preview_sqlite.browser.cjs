@@ -91,12 +91,15 @@ with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as conn:
     const preview = await previewResponse.json();
     assert.ok(preview.edit?.preview_token, preview.edit?.disabled_reason);
     assert.equal(preview.rows, 30);
-    assert.ok(preview.records.length > 1 && preview.records.length <= 12);
+    assert.equal(preview.records.length, 4);
+    assert.equal(preview.edit.rows.length, 30);
     assert.equal(preview.writes, false);
     assert.deepEqual(snapshot(), before);
+    assert.match(await page.locator("#editPreviewAvailability").textContent(), /見本 4行 \/ 編集可能 30行/);
     await page.locator("#editPreviewStart").click();
-    const field = page.getByLabel("entity_id（行 1）", { exact: true });
+    const field = page.getByLabel("entity_id（行 17）", { exact: true });
     await field.waitFor();
+    assert.equal(await page.locator("#editedPreviewGrid tbody tr").count(), 30);
     await field.fill("EDITED-SYNTH-01");
     assert.deepEqual(snapshot(), before);
     const planResponse = page.waitForResponse((r) => r.url() === url + "/api/preview-edits/plan", { timeout: 10000 });
@@ -110,7 +113,8 @@ with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as conn:
     assert.deepEqual(snapshot(), before);
     await page.locator("#editedPreviewExecute").click();
     await page.getByText("更新 1件、追加 0件、対象外 0件、競合 0件、失敗 0件。").waitFor();
-    const target = preview.records[0].id;
+    const target = preview.edit.rows[16].values.id;
+    assert.ok(!preview.records.some((row) => row.id === target));
     const expected = before.map((row) => row.id === target ? { ...row, entity_id: "EDITED-SYNTH-01" } : row);
     assert.deepEqual(snapshot(), expected);
     assert.deepEqual(actions.map(({ path }) => path), [
@@ -126,7 +130,7 @@ with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as conn:
     assert.ok(replay >= 400 && replay < 500);
     assert.deepEqual(snapshot(), expected);
     assert.deepEqual(errors, []);
-    console.log("PASS: Chromium + 隔離SQLite。生成設定30行に対し1行1列のみ更新。途中の書き込みなし・確認トークン再使用拒否。");
+    console.log("PASS: Chromium + 隔離SQLite。30行すべてを編集画面に表示し、見本にない17行目の1列だけを更新。計画まで書き込みなし・確認トークン再使用拒否。");
   } finally {
     if (browser) await browser.close();
     if (server?.exitCode === null) { server.kill(); await once(server, "exit"); }

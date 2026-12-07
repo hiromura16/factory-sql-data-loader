@@ -196,6 +196,52 @@ def test_optional_editor_failure_does_not_change_offline_preview(
     assert state(db) == before
 
 
+def test_edit_plan_accepts_more_than_the_display_sample(sample):
+    client, db, spec = sample
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.executemany(
+            "INSERT INTO rows(k, part, label) VALUES (?, 'one', 'before')",
+            [(i,) for i in range(2, 30)],
+        )
+    before = state(db)
+    pv = preview(client, {**spec, "rows": 30})
+    assert pv["sample_sequences"] == [0, 1, 2, 29]
+    assert [int(row["values"]["k"]) for row in pv["edit"]["rows"]] == list(range(30))
+    assert pv["edit"]["limit_reason"] is None
+    receipt = baseline(client, pv["edit"])
+    operation = plan(client, receipt, [(i, {"label": "changed"}) for i in range(16, 30)])
+    assert operation["summary"]["row_count"] == 14
+    assert state(db) == before
+    response = post(client, "execute", {"token": operation["token"]})
+    assert response.status_code == 200, response.json()
+    assert response.json()["updated"] == 14
+    assert state(db) == before[:16] + [
+        (k, part, "changed", active, job_id)
+        for k, part, _, active, job_id in before[16:]
+    ]
+
+
+def test_over_limit_keeps_representative_edit_rows_and_reports_limit(sample):
+    client, _, spec = sample
+    pv = preview(client, {**spec, "rows": edits.MAX_EDIT_ROWS + 1})
+    assert len(pv["edit"]["rows"]) == len(pv["records"])
+    assert f"{edits.MAX_EDIT_ROWS}行以下" in pv["edit"]["limit_reason"]
+
+
+@pytest.mark.parametrize("omitted", ["k", "label"])
+def test_omitted_field_outside_the_sample_does_not_break_preview(sample, omitted):
+    client, _, spec = sample
+    anomalies = [{
+        "field": omitted,
+        "operation": "omit",
+        "when": {"field": "k", "operator": "eq", "value": 16},
+    }]
+    pv = preview(client, {**spec, "rows": 30, "anomalies": anomalies})
+    assert pv["sample_sequences"] == [0, 1, 2, 29]
+    assert all(omitted in row for row in pv["records"])
+    assert "disabled_reason" in pv["edit"] and "preview_token" not in pv["edit"]
+
+
 def test_reject_keys_internal_invalid_types_and_unknown_rows(sample):
     client, db, spec = sample
     before = state(db)

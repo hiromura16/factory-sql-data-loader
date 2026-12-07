@@ -28,7 +28,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.dialects import mssql
 
 from config import IDENTIFIER
-from generation import GenerationError, resolve
+from generation import GenerationError, generate_record, resolve
 from preset_editor import clean_secrets
 
 
@@ -37,7 +37,7 @@ PREVIEW_SECONDS = 30 * 60
 PLAN_SECONDS = 120
 MAX_PENDING = 64
 MAX_BYTES = 128 * 1024
-MAX_SAMPLE = 12
+MAX_EDIT_ROWS = 100
 LOCKED = {
     "id",
     "record_key",
@@ -77,7 +77,7 @@ class ChangedRow(EditRequest):
 class PlanRequest(EditRequest):
     baseline_token: str = Field(min_length=32, max_length=64)
     mode: Literal["update", "upsert"]
-    rows: list[ChangedRow] = Field(min_length=1, max_length=MAX_SAMPLE)
+    rows: list[ChangedRow] = Field(min_length=1, max_length=MAX_EDIT_ROWS)
 
 
 class WriteRequest(EditRequest):
@@ -641,6 +641,19 @@ def cap_from_env(name, fallback):
         return int(fallback)
 
 
+def full_edit_rows(spec):
+    """生成と同じ順に行を集め、JSON配列の容量上限を超えた時点で止める。"""
+    records = []
+    size = 2  # JSON配列の括弧
+    for offset in range(spec.rows):
+        row = generate_record(spec, spec.start_sequence + offset)
+        size += len(compact(row)) + bool(records)
+        if size > MAX_BYTES:
+            return None
+        records.append(row)
+    return records
+
+
 class EditService:
     """送信者・有効期限付きのメモリー内編集状態と確認を管理する。"""
 
@@ -652,7 +665,7 @@ class EditService:
         self.key = secrets.token_bytes(32)
         self.lock = Lock()
         self.pending = {kind: OrderedDict() for kind in ("preview", "baseline", "plan")}
-        self.limit = min(MAX_SAMPLE, cap_from_env("SQL_PREVIEW_EDIT_MAX_ROWS", "1000"))
+        self.limit = min(MAX_EDIT_ROWS, cap_from_env("SQL_PREVIEW_EDIT_MAX_ROWS", "100"))
         self.warning = min(
             self.limit, cap_from_env("SQL_PREVIEW_EDIT_WARN_ROWS", "100")
         )
@@ -709,8 +722,8 @@ class EditService:
             return None
         return cookie
 
-    def preview(self, request, response, spec, records):
-        """生成済みの見本と現在の接続版だけを固定し、対象DBへ接続しない。"""
+    def preview(self, request, response, spec, samples):
+        """表示用の見本とは別に編集行と接続版を固定する。対象DBへ接続しない。"""
         if self.actor is None:
             return {
                 "disabled_reason": "編集のDB確認・反映には管理画面の認証設定が必要です"
@@ -720,12 +733,21 @@ class EditService:
             PRIVATE_COLUMN.search(re.sub(r"[^a-z0-9]", "", k.lower())) for k in keys
         ):
             return {"disabled_reason": "機微情報を含まない主キーを設定してください"}
-        if any(row[key] is None for row in records for key in keys):
-            return {"disabled_reason": "主キーが空の行は編集できません"}
+        records = samples[:self.limit]
+        limit_reason = None
+        if spec.rows > self.limit:
+            limit_reason = f"全行を開くには、生成件数を{self.limit}行以下にしてください。"
         try:
-            if len(compact(records)) > MAX_BYTES or compact(
-                clean_secrets(records)
-            ) != compact(records):
+            if limit_reason is None:
+                all_rows = full_edit_rows(spec)
+                if all_rows is not None:
+                    records = all_rows
+                else:
+                    limit_reason = "全行のデータが大きすぎます。生成件数を減らしてください。"
+            if any(row.get(key) is None for row in records for key in keys):
+                return {"disabled_reason": "主キーが空の行は編集できません"}
+            encoded = compact(records)
+            if len(encoded) > MAX_BYTES or compact(clean_secrets(records)) != encoded:
                 return {
                     "disabled_reason": "機微名の項目またはサイズ上限を確認してください"
                 }
@@ -733,6 +755,8 @@ class EditService:
             if len(set(identity)) != len(identity):
                 return {"disabled_reason": "プレビュー内の主キーが重複しています"}
             _, revision = self.load_profile(spec.connection_id)
+        except GenerationError:
+            return {"disabled_reason": "編集対象に生成できない行があります。生成条件を確認してください"}
         except (HTTPException, ValueError, TypeError, RecursionError):
             return {
                 "disabled_reason": "編集用の接続プロファイルまたは型を確認してください"
@@ -757,6 +781,7 @@ class EditService:
             return {"disabled_reason": "この見本には編集用に表示できない項目があります"}
         except (
             GenerationError,
+            KeyError,
             ValueError,
             TypeError,
             RecursionError,
@@ -779,6 +804,7 @@ class EditService:
             "preview_token": self.issue("preview", session, value),
             "columns": list(meta.values()),
             "rows": visible,
+            "limit_reason": limit_reason,
         }
 
     def profile(self, preview):
