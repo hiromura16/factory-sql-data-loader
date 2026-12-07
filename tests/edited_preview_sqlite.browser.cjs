@@ -97,10 +97,14 @@ with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as conn:
     assert.deepEqual(snapshot(), before);
     assert.match(await page.locator("#editPreviewAvailability").textContent(), /見本 4行 \/ 編集可能 30行/);
     await page.locator("#editPreviewStart").click();
-    const field = page.getByLabel("entity_id（行 17）", { exact: true });
+    const field = page.getByLabel("value（行 17）", { exact: true });
     await field.waitFor();
     assert.equal(await page.locator("#editedPreviewGrid tbody tr").count(), 30);
-    await field.fill("EDITED-SYNTH-01");
+    assert.equal(await page.getByLabel("id（行 17）", { exact: true }).count(), 0);
+    for (const key of ["sequence_no", "entity_no", "entity_id", "status", "value", "event_time"]) {
+      assert.ok(await page.getByLabel(key + "（行 17）", { exact: true }).isEnabled(), key);
+    }
+    await field.fill("87.25");
     assert.deepEqual(snapshot(), before);
     const planResponse = page.waitForResponse((r) => r.url() === url + "/api/preview-edits/plan", { timeout: 10000 });
     await page.locator("#editedPreviewPlan").click();
@@ -109,13 +113,13 @@ with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as conn:
     const plan = await planReceipt.json();
     assert.equal(plan.summary.row_count, 1);
     assert.equal(plan.summary.field_count, 1);
-    assert.deepEqual(plan.summary.update_columns, ["entity_id"]);
+    assert.deepEqual(plan.summary.update_columns, ["value"]);
     assert.deepEqual(snapshot(), before);
     await page.locator("#editedPreviewExecute").click();
     await page.getByText("更新 1件、追加 0件、対象外 0件、競合 0件、失敗 0件。").waitFor();
     const target = preview.edit.rows[16].values.id;
     assert.ok(!preview.records.some((row) => row.id === target));
-    const expected = before.map((row) => row.id === target ? { ...row, entity_id: "EDITED-SYNTH-01" } : row);
+    const expected = before.map((row) => row.id === target ? { ...row, value: 87.25 } : row);
     assert.deepEqual(snapshot(), expected);
     assert.deepEqual(actions.map(({ path }) => path), [
       "/api/preview", "/api/preview-edits/baseline", "/api/preview-edits/plan", "/api/preview-edits/execute",
@@ -130,7 +134,7 @@ with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as conn:
     assert.ok(replay >= 400 && replay < 500);
     assert.deepEqual(snapshot(), expected);
     assert.deepEqual(errors, []);
-    console.log("PASS: Chromium + 隔離SQLite。30行すべてを編集画面に表示し、見本にない17行目の1列だけを更新。計画まで書き込みなし・確認トークン再使用拒否。");
+    console.log("PASS: Chromium + 隔離SQLite。30行の主キー以外6列を開き、17行目のvalueだけ小数で更新。計画まで書き込みなし・確認トークン再使用拒否。");
   } finally {
     if (browser) await browser.close();
     if (server?.exitCode === null) { server.kill(); await once(server, "exit"); }

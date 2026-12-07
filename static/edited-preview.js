@@ -406,7 +406,7 @@
       const primary = column.primary_key || active.keyColumns.includes(column.key);
       const caption = primary ? "主キーのため変更できません。"
         : SECRET.test(column.key) ? "秘密情報として扱う列は表示・編集できません。"
-          : "内部管理または読み取り専用の列です。";
+          : column.reason || "データベース側の読み取り専用列です。";
       const value = SECRET.test(column.key) ? "〈非表示〉" : shown(row.values[column.key]);
       cell.append(el("span", { title: caption }, "🔒 " + value), el("small", {}, caption));
     }
