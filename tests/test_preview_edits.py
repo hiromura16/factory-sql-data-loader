@@ -159,6 +159,43 @@ def test_only_one_displayed_row_and_changed_column_written(sample, monkeypatch):
     assert post(client, "execute", {"token": selected["token"]}).status_code == 428
 
 
+@pytest.mark.parametrize("key", ["token_count", "password_attempts"])
+def test_optional_editor_failure_does_not_change_offline_preview(
+    sample, monkeypatch, key
+):
+    """編集画面の機微名フィルターは、通常の合成見本には適用しない。"""
+    admin, db, spec = sample
+    before = state(db)
+    spec = {
+        **spec,
+        "fields": [
+            {**field, "value": {key: 2}} if field["name"] == "payload" else field
+            for field in spec["fields"]
+        ],
+    }
+
+    def prohibited(*args, **kwargs):
+        pytest.fail("通常のプレビューでDBへ接続・編集権限を発行してはいけません")
+
+    monkeypatch.setattr(edits, "connected", prohibited)
+    monkeypatch.setattr(edits.EditService, "issue", prohibited)
+    authenticated = admin.post("/api/preview", json=spec, headers=ORIGIN)
+    assert authenticated.status_code == 200, authenticated.json()
+    assert "set-cookie" not in authenticated.headers
+    ordinary_with_admin = authenticated.json()
+    assert set(ordinary_with_admin.pop("edit")) == {"disabled_reason"}
+    assert ordinary_with_admin["rows"] == 80
+    assert ordinary_with_admin["writes"] is False
+    assert ordinary_with_admin["records"][0]["payload"] == {key: 2}
+
+    monkeypatch.delenv("ADMIN_USERNAME")
+    monkeypatch.delenv("ADMIN_PASSWORD_FILE")
+    ordinary = preview(TestClient(create_app("sql", "test", database)), spec)
+    assert set(ordinary.pop("edit")) == {"disabled_reason"}
+    assert ordinary == ordinary_with_admin
+    assert state(db) == before
+
+
 def test_reject_keys_internal_invalid_types_and_unknown_rows(sample):
     client, db, spec = sample
     before = state(db)

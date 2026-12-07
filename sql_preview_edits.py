@@ -739,6 +739,30 @@ class EditService:
             }
         if spec.connection_revision not in (None, revision):
             return {"disabled_reason": "現在の接続プロファイルの版を選んでください"}
+        fields = {f.name: f for f in spec.fields}
+        value = Preview(
+            spec, revision, {str(i): row for i, row in enumerate(records)}, fields, keys
+        )
+        # オプションの編集用表示だけが不適格でも、通常の合成見本は返す。
+        # 編集セッションとハンドルは、画面に渡せることを確認してから発行する。
+        try:
+            meta = {name: descriptor(field, spec) for name, field in fields.items()}
+            visible = [
+                {"id": row_id, "values": public_values(value, meta, row)}
+                for row_id, row in value.records.items()
+            ]
+        except HTTPException as error:
+            if error.status_code != 422:
+                raise
+            return {"disabled_reason": "この見本には編集用に表示できない項目があります"}
+        except (
+            GenerationError,
+            ValueError,
+            TypeError,
+            RecursionError,
+            ArithmeticError,
+        ):
+            return {"disabled_reason": "この見本には編集用に表示できない項目があります"}
         session = self.session(request)
         if session is None:
             session = secrets.token_urlsafe(32)
@@ -751,18 +775,10 @@ class EditService:
                 samesite="strict",
                 path="/api",
             )
-        fields = {f.name: f for f in spec.fields}
-        value = Preview(
-            spec, revision, {str(i): row for i, row in enumerate(records)}, fields, keys
-        )
-        meta = {name: descriptor(field, spec) for name, field in fields.items()}
         return {
             "preview_token": self.issue("preview", session, value),
             "columns": list(meta.values()),
-            "rows": [
-                {"id": row_id, "values": public_values(value, meta, row)}
-                for row_id, row in value.records.items()
-            ],
+            "rows": visible,
         }
 
     def profile(self, preview):
