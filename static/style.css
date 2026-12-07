@@ -1089,3 +1089,29 @@ select {
     flex-wrap: wrap;
   }
 }
+
+/* 見本からの手動変更を通常の大量生成と視覚的に分ける。 */
+#editPreviewStart, #editedPreviewPlan { margin: 0.65rem 0; }
+.edited-preview-actions { align-items: end; margin-bottom: .75rem; }
+#editedPreviewGrid { max-height: 31rem; margin: .65rem 0; }
+#editedPreviewGrid td { min-width: 10rem; vertical-align: top; }
+#editedPreviewGrid th { position: sticky; top: 0; background: var(--panel); }
+#editedPreviewGrid td > input, #editedPreviewGrid td > select, #editedPreviewGrid textarea { width: 100%; }
+#editedPreviewGrid td small { display: block; white-space: normal; margin: .3rem 0; }
+.edited-preview-null { display: inline-flex; align-items: center; gap: .3rem; }
+.edited-preview-null input { width: auto; }
+td.edited-preview-changed { box-shadow: inset .22rem 0 var(--warn); background: var(--panel2); }
+#editedPreviewGrid tr td:first-child button { display: block; margin-top: .3rem; }
+#editedPreviewConfirm {
+  color: var(--ink);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  width: min(850px, 94vw);
+  max-height: 90vh;
+}
+#editedPreviewConfirm::backdrop { background: #070a0cbb; }
+.edited-preview-summary { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .3rem 1.1rem; margin: .8rem 0; }
+.edited-preview-summary dt { color: var(--muted); }
+.edited-preview-summary dd { margin: 0; overflow-wrap: anywhere; }
+.edited-preview-change { white-space: pre-wrap; overflow-wrap: anywhere; padding-left: 1rem; }

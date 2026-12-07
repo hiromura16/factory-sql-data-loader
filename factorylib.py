@@ -530,6 +530,12 @@ def create_app(kind, title, adapter):
             raise HTTPException(422, "このツールでは使用できない接続方式です")
         return value, version
 
+    sql_edits = None
+    if kind == "sql":
+        from sql_preview_edits import install_preview_edits
+
+        sql_edits = install_preview_edits(app, adapter, profile, runtime, credentials)
+
     # 利用者向け生成例外以外の型エラー詳細は一般化して422を返す。全行保証ではない。
     def checked(spec):
         """生成条件を代表位置で検証し、ツール違いの再送・ファイル破損指定を拒否する。"""
@@ -772,7 +778,7 @@ def create_app(kind, title, adapter):
         summary='実行前に生成の見本を見る',
         tags=['設定・ひな型'],
     )
-    def preview(spec: RunSpec):
+    def preview(request: Request, response: Response, spec: RunSpec):
         """入力を検証し、先頭や異常条件の境界で合成した値を records に返します。writes は false です。実行先へ出力しません。"""
         checked(spec)
         offsets = sorted(set(list(range(min(3, spec.rows))) + sample_offsets(spec)))[
@@ -808,6 +814,10 @@ def create_app(kind, title, adapter):
                 raise
             payloads.append(payload)
         return {
+            **(
+                {"edit": sql_edits.preview(request, response, spec, records)}
+                if sql_edits is not None else {}
+            ),
             "sample_sequences": [spec.start_sequence + i for i in offsets],
             "anomaly_hits": anomaly_hits,
             "warnings": anomaly_warnings(spec),
