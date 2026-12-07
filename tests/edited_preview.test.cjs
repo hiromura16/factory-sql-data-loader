@@ -19,10 +19,16 @@ test("文字列・boolean・NULL・候補・JSON・UUIDを別の値として扱�
   assert.equal(parse("false", { type: "boolean", nullable: true }, true), null);
   assert.throws(() => parse("", { type: "boolean" }, true), /NULL/);
   assert.deepEqual(parse("1", { type: "choice", choices: ["", { value: 2 }] }), { value: 2 });
-  assert.deepEqual(parse('{"n":3}', { type: "json" }), { n: 3 });
+  assert.equal(parse('{"n":3}', { type: "json" }), '{"n":3}');
   assert.throws(() => parse("{", { type: "json" }), /JSON/);
-  assert.throws(() => parse('{"n":9007199254740993}', { type: "json" }), /正確/);
-  assert.throws(() => parse('{"n":1e400}', { type: "json" }), /正確/);
+  const exact = '{ "n": 0.123456789012345678901234, "tiny": 1e-400, "large": 9007199254740993 }';
+  assert.equal(parse(exact, { type: "json" }), exact);
+  assert.equal(display(exact, { type: "json" }), exact);
+  assert.equal(parse("null", { type: "json", nullable: true }), "null");
+  assert.equal(parse("null", { type: "json", nullable: true }, true), null);
+  assert.equal(equal('{"tiny":1e-400}', '{"tiny":0}', { type: "json" }), false);
+  assert.equal(equal('{"n":0.123456789012345678901234}', ' { "n":0.123456789012345678901234 } ', { type: "json" }), true);
+  assert.equal(equal('{"t": " a "}', '{"t":"a"}', { type: "json" }), false);
   assert.equal(parse("A1B2C3D4-ABCD-4FFF-8000-001122334455", { type: "uuid" }),
     "a1b2c3d4-abcd-4fff-8000-001122334455");
   assert.equal(equal({ b: 2, a: 1 }, { a: 1, b: 2 }, { type: "json" }), true);

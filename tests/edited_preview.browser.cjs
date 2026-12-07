@@ -11,9 +11,11 @@ const columns = [
   { key: "enabled", type: "boolean", nullable: false },
   { key: "last_seen", type: "datetime", nullable: true },
   { key: "memo", type: "string", nullable: true },
+  { key: "details", type: "json", nullable: true },
 ];
 const values = { logger_id: "SYNTH-01", site_id: 10, job_id: "internal", logger_name: "見本",
-  threshold: "0.1250", enabled: true, last_seen: "2026-11-27T00:00:00Z", memo: "旧値" };
+  threshold: "0.1250", enabled: true, last_seen: "2026-11-27T00:00:00Z", memo: "旧値",
+  details: '{"sample":1}' };
 
 async function main() {
   const url = process.argv[2];
@@ -65,7 +67,8 @@ async function main() {
       if (path === "/api/preview-edits/execute") {
         assert.deepEqual(payload, { token: "final-capability" });
         return conflict
-          ? route.fulfill({ status: 409, json: { detail: { updated: 0, skipped: 0, conflicts: 1, failed: 0, rolled_back: true } } })
+          ? route.fulfill({ status: 409, json: { detail: { updated: 0, skipped: 0, conflicts: 1, failed: 0, rolled_back: true,
+            reason: "row_changed", affected_row_ids: ["0", "not-a-visible-row"] } } })
           : route.fulfill({ json: { updated: 1, inserted: 0, skipped: 0, conflicts: 0, failed: 0, rolled_back: false } });
       }
       // 本試験の編集画面から、通常書き込み等への通信は許可しない。
@@ -95,6 +98,8 @@ async function main() {
     await at("enabled").selectOption("false");
     await at("last_seen").fill("2026-12-07T16:30:00");
     await page.getByLabel("memo（行 1）をNULLにする", { exact: true }).check();
+    const rawJson = '{"precise":0.123456789012345678901234,"tiny":1e-400}';
+    await at("details").fill(rawJson);
     assert.equal(await at("memo").isDisabled(), true);
     await page.locator("#editedPreviewMode").selectOption("upsert");
     await page.locator("#editedPreviewFilter").check();
@@ -124,7 +129,8 @@ async function main() {
     await wait("#editedPreviewConfirm[open]");
     assert.equal(await page.locator("#editedPreviewExecute").textContent(), "1件の変更をUPSERTする");
     assert.deepEqual(lastPlan.rows, [{ id: "0", changes: { logger_name: "変更テスト",
-      enabled: false, last_seen: "2026-12-07T07:30:00.000Z", memo: null } }]);
+      enabled: false, last_seen: "2026-12-07T07:30:00.000Z", memo: null, details: rawJson } }]);
+    assert.ok((await page.locator("#editedPreviewFinal").textContent()).includes(rawJson));
     assert.equal(executes().length, 0);
     await page.locator("#editedPreviewCancel").click();
     assert.equal(executes().length, 0);
@@ -133,6 +139,13 @@ async function main() {
     await page.locator("#editedPreviewPlan").click();
     await page.locator("#editedPreviewExecute").click();
     await page.getByText(/競合 1件.*ロールバック/).waitFor();
+    assert.equal(await at("logger_name").inputValue(), "変更テスト");
+    assert.equal(executes().length, 1);
+    await page.getByText("要確認：logger_id = SYNTH-01 / site_id = 10", { exact: true }).waitFor();
+    assert.equal(await page.locator("#editedPreviewPlan").isDisabled(), true);
+    const exclude = page.getByRole("button", { name: /競合行 .*SYNTH-01.*対象から外す/ });
+    await exclude.click();
+    await page.getByText("対象外：logger_id = SYNTH-01 / site_id = 10", { exact: true }).waitFor();
     assert.equal(await at("logger_name").inputValue(), "変更テスト");
     assert.equal(executes().length, 1);
     assert.deepEqual(failures, []);

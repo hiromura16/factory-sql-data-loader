@@ -43,8 +43,17 @@
     return value;
   }
 
+  // JSONの構造間の空白だけを除く。文字列内の空白・全数値の表記を保持する。
+  function compactJsonText(raw) {
+    return raw.replace(/"(?:[^"\\]|\\[\s\S])*"|[ \t\n\r]+/g, (token) =>
+      token.startsWith('"') ? token : "");
+  }
+
   function equal(a, b, column) {
     const type = kind(column);
+    if (type === "json" && typeof a === "string" && typeof b === "string") {
+      return compactJsonText(a) === compactJsonText(b);
+    }
     if (a !== null && a !== undefined && b !== null && b !== undefined) {
       if (type === "integer") {
         try { return BigInt(a) === BigInt(b); } catch { return false; }
@@ -120,19 +129,10 @@
       case "choice":
         if (!/^\d+$/.test(raw) || !own(column.choices, Number(raw))) throw new Error("候補を選択してください。");
         return column.choices[Number(raw)];
-      case "json": {
-        let imprecise = false;
-        let value;
-        try {
-          value = JSON.parse(raw, (_key, item) => {
-            if (typeof item === "number" && (!Number.isFinite(item)
-                || (Number.isInteger(item) && !Number.isSafeInteger(item)))) imprecise = true;
-            return item;
-          });
-        } catch { throw new Error("JSONの構文を確認してください。"); }
-        if (imprecise) throw new Error("正確に扱えないJSON数値です。必要な場合は文字列で指定してください。");
-        return value;
-      }
+      case "json":
+        // パーサーは構文確認にだけ使う。Number化した結果は読み取らず送信しない。
+        try { JSON.parse(raw); } catch { throw new Error("JSONの構文を確認してください。"); }
+        return raw;
       default: return raw;
     }
   }
@@ -142,7 +142,7 @@
     if (value === null || value === undefined) return "";
     const type = kind(column);
     if (type === "choice") return String(column.choices.findIndex((item) => equal(item, value, { type: "json" })));
-    if (type === "json") return JSON.stringify(value);
+    if (type === "json") return typeof value === "string" ? value : "";
     if (type === "datetime") {
       const stamp = String(value).trim().replace(" ", "T");
       const match = /^(\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d)?)(?:\.(\d{1,6}))?(Z|[+-]\d\d:?\d\d)?$/i.exec(stamp);
@@ -263,6 +263,10 @@
           );
           if (Object.keys(counts).length) {
             if (detail.rolled_back === true) counts.rolled_back = true;
+            const allowed = new Set(["row_changed", "row_created", "row_missing", "target_changed", "constraint_conflict"]);
+            if (allowed.has(detail.reason)) counts.reason = detail.reason;
+            if (Array.isArray(detail.affected_row_ids)) counts.affected_row_ids = detail.affected_row_ids
+              .slice(0, 12).filter((id) => typeof id === "string");
             throw Object.assign(new Error("反映結果を確認"), { status: response.status, previewCounts: counts });
           }
         }
@@ -322,6 +326,26 @@
 
     function refreshSummary() {
       const rows = localDiff();
+      const conflictList = get("#editedPreviewConflicts");
+      conflictList.replaceChildren();
+      conflictList.hidden = true;
+      if (active?.targetChanged) {
+        conflictList.hidden = false;
+        conflictList.append(el("p", {}, "テーブルまたは接続先の構成が変更されました。いまの条件では反映できません。同じ対象を確認し直してください。"));
+      }
+      for (const row of active?.rows ?? []) {
+        if (!active.conflicts.has(row.id)) continue;
+        conflictList.hidden = false;
+        const label = active.keyColumns.map((key) =>
+          key + " = " + (SECRET.test(key) ? "〈非表示〉" : shown(row.values[key]))).join(" / ");
+        const item = el("div", { class: "edited-preview-conflict-row" });
+        const excluded = active.excluded.has(row.id);
+        item.append(el("span", {}, (excluded ? "対象外：" : "要確認：") + label));
+        if (!excluded) item.append(button("この行を対象から外す", () => {
+          active.excluded.add(row.id); invalidate(); render(); scheduleDraft();
+        }, { class: "ghost", "aria-label": "競合行 " + label + " を対象から外す" }));
+        conflictList.append(item);
+      }
       const selected = rows.filter((row) => row.selected);
       const valid = selected.length > 0 && (() => {
         try { rowPayload(); return true; } catch { return false; }
@@ -329,7 +353,8 @@
       const fields = selected.reduce((total, row) => total + Object.keys(row.fields).length, 0);
       counts.textContent = "変更 " + rows.length + "行 / 選択 " + selected.length + "行・" + fields + "セル";
       diff.textContent = JSON.stringify(rows, null, 2);
-      stage.disabled = !valid || !active?.baselineToken;
+      stage.disabled = !valid || !active?.baselineToken || active.targetChanged
+        || [...active.conflicts].some((id) => active.edits.has(id) && !active.excluded.has(id));
       if (get("#editedPreviewDiffBox").open === false && !rows.length) diff.textContent = "[]";
     }
 
@@ -429,6 +454,9 @@
         message.textContent = issue || (invalid ? "この入力を確認してください。" : selected ? "変更あり" : "");
         message.className = invalid ? "error" : "muted";
         undo.hidden = !selected;
+        if (type === "json") {
+          sent.textContent = "入力したJSONテキストをそのまま確認に渡します。SQL NULLは上のチェック欄で指定します。";
+        }
         if (type === "datetime") {
           const value = selected?.value ?? original;
           sent.textContent = "画面: " + zone + " ／ 送信予定 UTC: "
@@ -459,6 +487,7 @@
       for (const row of active.rows) {
         if (filter.checked && !active.edits.has(row.id)) continue;
         const tr = el("tr");
+        if (active.conflicts.has(row.id)) tr.className = "edited-preview-conflict-table-row";
         const control = el("td");
         const include = el("input", { type: "checkbox", "aria-label": "行 " + (active.rows.indexOf(row) + 1) + "を反映対象にする" });
         include.checked = !active.excluded.has(row.id);
@@ -469,7 +498,9 @@
         });
         const rowLabel = el("label", { class: "edited-preview-null" });
         rowLabel.append(include, document.createTextNode(row.found ? " 既存" : " 未登録"));
-        control.append(rowLabel, button("行を戻す", () => {
+        control.append(rowLabel);
+        if (active.conflicts.has(row.id)) control.append(el("small", {}, "この行は最新値の確認が必要です。"));
+        control.append(button("行を戻す", () => {
           active.edits.delete(row.id); invalidate(); render(); scheduleDraft();
         }, { class: "ghost" }));
         tr.append(control);
@@ -523,7 +554,7 @@
       active = {
         candidate, fingerprint: candidate.fingerprint, baseline, baselineToken: checked.baseline_token,
         keyColumns: checked.key_columns ?? columns.filter((c) => c.primary_key).map((c) => c.key),
-        rows, columns, edits: new Map(), excluded: new Set(),
+        rows, columns, edits: new Map(), excluded: new Set(), conflicts: new Set(), targetChanged: false,
       };
       if (restoring || existing) {
         const saved = restoring?.rows ?? Array.from(existing.edits, ([id, entries]) =>
@@ -628,7 +659,7 @@
 
     stage.addEventListener("click", hold(async () => {
       const rows = rowPayload(), expectedMode = mode.value;
-      if (!rows.length || !["update", "upsert"].includes(expectedMode)) return;
+      if (!rows.length || stage.disabled || !["update", "upsert"].includes(expectedMode)) return;
       const response = await call("plan", { baseline_token: active.baselineToken, mode: expectedMode, rows });
       const summary = response?.summary;
       if (!response?.token || !Array.isArray(summary?.rows) || summary.rows.length !== rows.length
@@ -649,9 +680,20 @@
       try { result = await call("execute", { token }); }
       catch (error) {
         if (error?.previewCounts) {
-          alert(resultLine(error.previewCounts) + (error.previewCounts.conflicts
-            ? " 最新のDB値を読み直すか、競合した行を対象から外してください。" : "")
-            + " 編集内容は保持しています。", true);
+          const failure = error.previewCounts;
+          const ids = new Set(active.rows.map((row) => row.id));
+          for (const id of failure.affected_row_ids ?? []) if (ids.has(id)) active.conflicts.add(id);
+          if (failure.reason === "target_changed") active.targetChanged = true;
+          const hint = {
+            row_changed: " 編集開始後に行が変わりました。",
+            row_created: " 未登録だった行が作成されました。",
+            row_missing: " 対象行がなくなった、または未登録です。",
+            target_changed: " テーブルまたは接続先の構成が変わりました。",
+            constraint_conflict: " 既存のキーや列の制約を確認してください。",
+          };
+          alert(resultLine(failure) + (failure.reason && own(hint, failure.reason) ? hint[failure.reason] : "")
+            + " 最新のDB値を読み直すか、表示された行を対象から外してください。編集内容は保持しています。", true);
+          render();
           return;
         }
         throw error;

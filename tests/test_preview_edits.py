@@ -172,7 +172,7 @@ def test_reject_keys_internal_invalid_types_and_unknown_rows(sample):
         [(0, {"observed": "2026-04-01T00:00:00"})],
         [(999, {"label": "new"})],
         [(0, {"label": None})],
-        [(0, {"payload": {"password": "must-not-be-kept"}})],
+        [(0, {"payload": '{"password":"must-not-be-kept"}'})],
     ):
         response = post(client, "plan", payload(receipt, candidate))
         assert response.status_code == 422, response.json()
@@ -191,11 +191,67 @@ def test_atomic_conflict_on_unedited_column(sample):
     response = post(client, "execute", {"token": operation["token"]})
     assert response.status_code == 409
     assert response.json()["detail"]["conflicts"] == 1
+    assert response.json()["detail"]["reason"] == "row_changed"
+    assert response.json()["detail"]["affected_row_ids"] == ["1"]
     assert response.json()["detail"]["rolled_back"]
     assert not response.json()["detail"]["updated"]
     assert [r[2] for r in state(db)] == ["visible first", "visible second"]
     current = baseline(client, preview(client, spec)["edit"])
     assert current["baseline_fingerprint"] != receipt["baseline_fingerprint"]
+
+
+def test_precise_json_text_and_sql_null(sample):
+    """桁が多い小数や指数、JSON nullをJS・DB変換で失わない。"""
+    client, db, spec = sample
+    original = '{"precise":1.0000000000000000001,"tiny":1e-9999}'
+    changed = '{"precise":1.0000000000000000002,"tiny":1e-9998}'
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE rows SET payload=? WHERE k=0", (original,))
+    receipt = baseline(client, preview(client, spec)["edit"])
+    assert receipt["rows"][0]["values"]["payload"] == original
+    selected = plan(client, receipt, [(0, {"payload": changed})])
+    assert selected["summary"]["rows"][0]["changes"]["payload"] == {
+        "before": original,
+        "after": changed,
+    }
+    assert post(client, "execute", {"token": selected["token"]}).status_code == 200
+    assert state(db, "SELECT payload, payload IS NULL FROM rows WHERE k=0") == [
+        (changed, 0)
+    ]
+
+    def write(value):
+        receipt = baseline(client, preview(client, spec)["edit"])
+        selected = plan(client, receipt, [(0, {"payload": value})])
+        assert post(client, "execute", {"token": selected["token"]}).status_code == 200
+
+    write("null")
+    assert state(db, "SELECT payload, payload IS NULL FROM rows WHERE k=0") == [
+        ("null", 0)
+    ]
+    write(None)
+    assert state(db, "SELECT payload, payload IS NULL FROM rows WHERE k=0") == [
+        (None, 1)
+    ]
+
+
+def test_native_json_that_cannot_roundtrip_is_rejected(sample):
+    """SQLiteの最上位小数と、数値を丸めるドライバー経路を確定前に拒否する。"""
+    client, db, spec = sample
+    receipt = baseline(client, preview(client, spec)["edit"])
+    for value in ("1.0000000000000000001", "1e-9999", "9999999999999999999999"):
+        rejected = post(client, "plan", payload(receipt, [(0, {"payload": value})]))
+        assert rejected.status_code == 422, rejected.json()
+    from config import FieldRule
+
+    field = FieldRule(name="payload", data_type="json")
+    col = sa.Column("payload", sa.JSON)
+    metadata = {"type": "json", "nullable": True}
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException):
+        edits.typed('{"value":1.0000000000000000001}', field, metadata, col, "mysql")
+    with pytest.raises(HTTPException):
+        edits.typed('{"value":1e-9999}', field, metadata, col, "mysql")
 
 
 def test_constraint_rolls_back_preceding_valid_change(sample):
@@ -210,6 +266,8 @@ def test_constraint_rolls_back_preceding_valid_change(sample):
     response = post(client, "execute", {"token": operation["token"]})
     assert response.status_code == 409
     assert response.json()["detail"]["rolled_back"]
+    assert response.json()["detail"]["reason"] == "constraint_conflict"
+    assert response.json()["detail"]["affected_row_ids"] == ["1"]
     assert state(db) == before
     assert "constraint-rejected" not in str(response.json())
 
@@ -247,7 +305,7 @@ def test_valid_types_and_explicit_sql_null(sample):
                     "quantity": "12.125",
                     "event_date": "2026-04-01",
                     "clock_time": "12:34:56",
-                    "payload": {"readable": [1, True]},
+                    "payload": '{"readable":[1,true]}',
                     "optional": None,
                 },
             )

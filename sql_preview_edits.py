@@ -117,8 +117,9 @@ class Plan:
 class EditConflict(Exception):
     """比較した状態が一致しないため、一切コミットしない。"""
 
-    def __init__(self, missing=False):
-        self.missing = missing
+    def __init__(self, reason, row_id=None):
+        self.reason = reason
+        self.row_id = row_id
 
 
 def fail(status, message):
@@ -135,6 +136,76 @@ def compact(value):
         sort_keys=True,
         separators=(",", ":"),
     ).encode()
+
+
+@dataclass(frozen=True)
+class JsonText:
+    """DBのJSON列へ丸めずに渡す検証済みテキスト。"""
+
+    text: str
+    mode: str
+    fallback: Any = None
+
+
+def json_text(value):
+    """有限のJSONを桁落ちなしで検証し、重複キーと機微名を拒否する。"""
+    if not isinstance(value, str) or len(value.encode()) > MAX_BYTES:
+        raise ValueError
+
+    def finite(number):
+        raise ValueError
+
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs) or any(
+            PRIVATE_COLUMN.search(re.sub(r"[^a-z0-9]", "", key.lower()))
+            for key in result
+        ):
+            raise ValueError
+        return result
+
+    parsed = json.loads(
+        value, parse_float=Decimal, parse_constant=finite, object_pairs_hook=unique
+    )
+    if clean_secrets(parsed) != parsed:
+        raise ValueError
+    return parsed
+
+
+def safe_json_numbers(value):
+    """浮動小数の独自実装を持つDBでは、正確に往復できない値を先に拒否する。"""
+    if isinstance(value, Decimal):
+        converted = float(value)
+        if (
+            not math.isfinite(converted)
+            or Decimal.from_float(converted) != value
+            or Decimal(str(converted)) != value
+        ):
+            raise ValueError
+        return converted
+    if type(value) is int and abs(value) > 2**53 - 1:
+        raise ValueError
+    if isinstance(value, dict):
+        return {key: safe_json_numbers(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [safe_json_numbers(item) for item in value]
+    return value
+
+
+def precise_json_numbers(value):
+    """PostgreSQL JSONBの数値範囲とアプリ側のサイズ上限内に収める。"""
+    if isinstance(value, Decimal) and (
+        abs(value.adjusted()) > 10000 or abs(value.as_tuple().exponent) > 10000
+    ):
+        raise ValueError
+    if isinstance(value, (dict, list)):
+        for item in value.values() if isinstance(value, dict) else value:
+            precise_json_numbers(item)
+
+
+def generated_json_text(value):
+    """生成値をAPI用のJSONテキストへ変換する。SQL NULLは別に維持する。"""
+    return None if value is None else compact(value).decode()
 
 
 def screen_value(value):
@@ -266,7 +337,7 @@ def descriptor(field, spec, column=None):
     return public
 
 
-def _typed(value, field, meta, column):
+def _typed(value, field, meta, column, dialect):
     """ブラウザー入力を型検査し、DBドライバーへ渡せる値だけに絞る。"""
     if value is None:
         if not meta["nullable"]:
@@ -312,13 +383,25 @@ def _typed(value, field, meta, column):
             raise ValueError
         return quantized
     if kind == "json":
-        encoded = compact(value)
-        if len(encoded) > MAX_BYTES:
-            raise ValueError
-        clean = clean_secrets(value)
-        if compact(clean) != encoded:
-            raise ValueError
-        return value if isinstance(t, sa.JSON) else encoded.decode()
+        parsed = json_text(value)
+        if not isinstance(t, sa.JSON):
+            limit = getattr(t, "length", None)
+            if not isinstance(t, sa.String) or limit and len(value) > limit:
+                raise ValueError
+            return value
+        if dialect == "sqlite":
+            # SQLiteのJSON列の数値親和性は最上位の小数を丸めうる。
+            if (
+                isinstance(parsed, Decimal)
+                or type(parsed) is int
+                and not -(2**63) <= parsed < 2**63
+            ):
+                raise ValueError
+            return JsonText(value, "sqlite")
+        if dialect == "postgresql":
+            precise_json_numbers(parsed)
+            return JsonText(value, "postgresql")
+        return JsonText(value, "driver", safe_json_numbers(parsed))
     if not isinstance(value, str):
         raise ValueError
     if kind == "datetime":
@@ -353,10 +436,10 @@ def _typed(value, field, meta, column):
     return value
 
 
-def typed(value, field, meta, column):
+def typed(value, field, meta, column, dialect=None):
     """値を例外に転載せず、不正な項目名のみ利用者に伝える。"""
     try:
-        return _typed(value, field, meta, column)
+        return _typed(value, field, meta, column, dialect)
     except (ValueError, TypeError, ArithmeticError, InvalidOperation, RecursionError):
         fail(422, f"{field.name} の型・文字数・NULL・選択肢を確認してください")
 
@@ -443,7 +526,14 @@ def open_target(conn, profile, preview):
 def by_key(conn, table, keys, values, *, lock=False):
     """値を束縛した主キー検索を行い、書き込み時だけ競合を直列化する。"""
     where = sa.and_(*(table.c[key] == values[key] for key in keys))
-    stmt = sa.select(table).where(where)
+    # DBドライバーのJSONデコードを通さない。SQL NULLとJSONのnullも区別する。
+    fields = [
+        sa.cast(column, sa.Text()).label(column.name)
+        if isinstance(column.type, sa.JSON)
+        else column
+        for column in table.columns
+    ]
+    stmt = sa.select(*fields).where(where)
     if lock:
         if conn.dialect.name == "mssql":
             stmt = stmt.with_hint(table, "WITH (UPDLOCK, HOLDLOCK)", "mssql")
@@ -523,14 +613,16 @@ def public_values(preview, meta, values, mapping=None):
         if col["locked"] and not col["primary_key"]:
             continue
         value = values[mapping[key] if mapping else key]
-        if col["type"] == "json" and isinstance(value, str) and mapping:
-            try:
-                value = json.loads(value)
-            except (ValueError, RecursionError):
-                fail(422, f"{field.name} の既存データは編集可能なJSONではありません")
-        if isinstance(value, (dict, list)):
+        if col["type"] == "json":
+            value = value if mapping else generated_json_text(value)
+            if value is not None:
+                try:
+                    json_text(value)
+                except (ValueError, RecursionError, ArithmeticError):
+                    fail(422, f"{field.name} のJSONが不正または表示範囲外です")
+        elif isinstance(value, (dict, list)):
             value = clean_secrets(value)
-        elif col["type"] not in {"choice", "json"}:
+        elif col["type"] != "choice":
             value = screen_value(value)
         result[key] = value
     try:
@@ -786,13 +878,13 @@ class EditService:
                 fail(422, "対象行が見本に含まれていないか、重複しています")
             original = p.records[row.id]
             found = b.rows[row.id][1] is not None
-            before = b.rows[row.id][2] if found else original
+            before = b.rows[row.id][2] if found else public_values(p, b.meta, original)
             changes, bound = {}, {}
             for k, raw in row.changes.items():
                 entry = b.meta.get(k)
                 if entry is None or entry["locked"]:
                     fail(422, "主キー・内部管理列・未登録の列は変更できません")
-                converted = typed(raw, p.fields[k], entry, b.columns[k])
+                converted = typed(raw, p.fields[k], entry, b.columns[k], profile.kind)
                 rendered = (
                     raw
                     if entry["type"] in {"json", "choice"}
@@ -812,7 +904,13 @@ class EditService:
                 keys = b.rows[row.id][0]
                 # 合成した見本の鍵・許可列だけを挿入する。管理列はDBの既定値に任せる。
                 insert = {
-                    b.mapping[k]: typed(original[k], p.fields[k], entry, b.columns[k])
+                    b.mapping[k]: typed(
+                        before[k] if entry["type"] == "json" else original[k],
+                        p.fields[k],
+                        entry,
+                        b.columns[k],
+                        profile.kind,
+                    )
                     for k, entry in b.meta.items()
                     if not entry["locked"] and b.mapping[k] not in bound
                 }
@@ -832,9 +930,9 @@ class EditService:
                         {
                             "insert_values": {
                                 key: (
-                                    row.changes[key]
+                                    changes[key]["after"]
                                     if key in changes
-                                    else screen_value(original[key])
+                                    else before.get(key, screen_value(original[key]))
                                 )
                                 for key in b.meta
                                 if b.mapping[key] in insert
@@ -934,10 +1032,18 @@ class EditService:
         }
         error = None
         status = 200
+        affected = []
+        reason = None
+        row_id = None
         try:
             with connected(self.adapter, profile, writing=True) as conn:
                 p = baseline.preview
-                table, mapping, _, database, signature = open_target(conn, profile, p)
+                try:
+                    table, mapping, _, database, signature = open_target(
+                        conn, profile, p
+                    )
+                except HTTPException as caught:
+                    raise EditConflict("target_changed") from caught
                 if (mapping, database, table.schema, table.name, signature) != (
                     baseline.mapping,
                     baseline.database,
@@ -945,42 +1051,48 @@ class EditService:
                     baseline.table,
                     baseline.signature,
                 ):
-                    raise EditConflict
+                    raise EditConflict("target_changed")
                 updates = []
                 # 全件のロックを取得し終えるまでDMLに進まない。
                 for row_id, (changed, new) in sorted(plan.mutations.items()):
                     keys, expected, _ = baseline.rows[row_id]
                     found, where = by_key(conn, table, tuple(keys), keys, lock=True)
                     if snapshot_hash(found) != expected:
-                        raise EditConflict
+                        cause = "row_created" if expected is None else "row_changed"
+                        raise EditConflict(cause, row_id)
                     if found is None and plan.operation == "update":
-                        raise EditConflict(missing=True)
-                    updates.append((found, where, changed, new))
-                for found, where, changed, new in updates:
+                        raise EditConflict("row_missing", row_id)
+                    updates.append((row_id, found, where, changed, new))
+                for row_id, found, where, changed, new in updates:
                     if found is None:
-                        conn.execute(sa.insert(table).values(_bind_values(new)))
+                        conn.execute(sa.insert(table).values(_bind_values(table, new)))
                         counts["inserted"] += 1
                     else:
                         result = conn.execute(
-                            sa.update(table).where(where).values(_bind_values(changed))
+                            sa.update(table)
+                            .where(where)
+                            .values(_bind_values(table, changed))
                         )
                         if result.supports_sane_rowcount() and result.rowcount != 1:
-                            raise EditConflict
+                            raise EditConflict("row_changed", row_id)
                         counts["updated"] += 1
         except EditConflict as caught:
             status = 409
-            error = (
-                "UPDATE対象が存在しません。新規追加はUPSERTを選び直してください"
-                if caught.missing
-                else "編集開始後に行または対象表が変更されました。最新値を読み直してください"
-            )
-            counts.update(
-                skipped=int(caught.missing), conflicts=int(not caught.missing)
-            )
+            reason = caught.reason
+            affected = [caught.row_id] if caught.row_id is not None else []
+            error = {
+                "target_changed": "接続先のテーブルまたは列定義が変わりました。見本から確認し直してください",
+                "row_missing": "UPDATE対象が存在しません。新規追加はUPSERTを選び直してください",
+                "row_created": "編集開始後に同じ主キーで行が追加されました。最新値を読み直してください",
+                "row_changed": "編集開始後に行が変更されました。最新値を読み直してください",
+            }[reason]
+            counts.update(conflicts=int(reason != "row_missing"))
         except IntegrityError:
             status = 409
+            reason = "constraint_conflict"
+            affected = [row_id] if row_id is not None else []
             error = "一意制約または列の制約により確定できません。最新値・入力を確認してください"
-            counts.update(conflicts=1)
+            counts.update(failed=1)
         except CommitUnknown:
             status = 503
             error = "確定結果を確認できません。再実行せず、DBの現在値と実行履歴を確認してください"
@@ -1023,13 +1135,36 @@ class EditService:
             history_saved = False
         payload = {"id": run, **counts, "history_saved": history_saved}
         if error:
-            fail(status, {"message": error, **payload})
+            fail(
+                status,
+                {
+                    "message": error,
+                    "reason": reason,
+                    "affected_row_ids": affected,
+                    **payload,
+                },
+            )
         return payload
 
 
-def _bind_values(values):
-    """その他の値はCoreの束縛を保ち、NoneだけをDBのNULLとして書く。"""
-    return {k: sa.null() if value is None else value for k, value in values.items()}
+def _bind_values(table, values):
+    """ネイティブJSONのテキストも束縛し、SQL NULLとJSONのnullを区別する。"""
+    result = {}
+    for key, value in values.items():
+        if value is None:
+            result[key] = sa.null()
+        elif not isinstance(value, JsonText):
+            result[key] = value
+        elif value.mode == "driver":
+            result[key] = sa.JSON.NULL if value.fallback is None else value.fallback
+        else:
+            bound = sa.bindparam(None, value.text, type_=sa.Text())
+            result[key] = (
+                sa.cast(bound, table.c[key].type)
+                if value.mode == "postgresql"
+                else bound
+            )
+    return result
 
 
 class CommitUnknown(Exception):

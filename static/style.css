@@ -1115,3 +1115,6 @@ td.edited-preview-changed { box-shadow: inset .22rem 0 var(--warn); background: 
 .edited-preview-summary dt { color: var(--muted); }
 .edited-preview-summary dd { margin: 0; overflow-wrap: anywhere; }
 .edited-preview-change { white-space: pre-wrap; overflow-wrap: anywhere; padding-left: 1rem; }
+.edited-preview-conflict-table-row > td:first-child { border-left: .22rem solid var(--warn); }
+.edited-preview-conflict-row { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
+.edited-preview-conflict-row span { overflow-wrap: anywhere; }
