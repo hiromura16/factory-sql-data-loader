@@ -86,8 +86,8 @@
             <h3>プレビュー <span class="badge">書き込みなし</span></h3>
             <p id="previewNote"></p>
             <div id="previewTable" class="table-scroll" tabindex="0" role="region" aria-label="生成データの見本"></div>
-            <p id="editPreviewAvailability" class="muted" hidden></p>
-            <button id="editPreviewStart" type="button" hidden>この見本で編集を始める（DBを読み取る）</button>
+            <p id="editPreviewAvailability" class="muted" aria-live="polite" hidden></p>
+            <button id="editPreviewStart" type="button" hidden>編集を始める（DBを読み取る）</button>
             <details>
               <summary>出力JSON / 処理結果</summary>
               <pre id="previewJson"></pre>
@@ -102,9 +102,9 @@
             </div>
           </section>
           <section id="editedPreview" class="card" aria-labelledby="editedPreviewHeading" hidden>
-            <h3 id="editedPreviewHeading">見本の行だけを編集・反映</h3>
+            <h3 id="editedPreviewHeading">生成データを編集・反映</h3>
             <p id="editedPreviewTarget" class="note"></p>
-            <p class="muted">最終実行まで書き込みません。既存行は読み取ったDB値から編集し、未登録行は見本の値から編集します。通常の生成とは別の操作です。</p>
+            <p class="muted">最終実行まで書き込みません。既存行は読み取ったDB値から編集し、未登録行は生成値から編集します。通常の生成とは別の操作です。</p>
             <p id="editedPreviewDraftHelp" class="muted">下書きはこのタブのブラウザー内に暗号化して保存します。秘密列や認証情報らしい入力は保存しません。接続先情報やDBの元データは保存しません。</p>
             <div class="actionbar edited-preview-actions">
               <label>操作
