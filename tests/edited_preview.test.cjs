@@ -52,3 +52,44 @@ test("秘密列・明らかな秘密値は暗号化した下書きにも入れ�
   assert.equal(editor.usableForDraft("note", { raw: "Bearer dummy-value" }), false);
   assert.equal(editor.usableForDraft("note", { raw: "https://user:fake@example.invalid" }), false);
 });
+
+test("固定小数の境界と表記上だけ異なる値を精度維持で比較する", () => {
+  const col = { type: "decimal", precision: 9, scale: 3 };
+  assert.equal(parse("66.9370", col), "66.9370");
+  assert.equal(display("70", col), "70.000");
+  assert.equal(display("-10.25", col), "-10.250");
+  assert.ok(equal("66.9370", "66.937", col));
+  for (const invalid of ["1000000", "-999999.9991", "", "NaN", "Infinity"]) {
+    assert.throws(() => parse(invalid, col));
+  }
+  assert.equal(parse("-999999.999", col), "-999999.999");
+});
+
+test("JSONのキー順・数値表記だけの変更を無視し、型と精度は区別する", () => {
+  const col = { type: "json" };
+  assert.ok(equal('{"b":true,"a":9007199254740993}', '{"a":9007199254740993.0,"b":true}', col));
+  assert.equal(equal('{"a":9007199254740993}', '{"a":9007199254740992}', col), false);
+  assert.equal(equal('[true,2]', '[1,2]', col), false);
+  assert.equal(equal('[1,2]', '[2,1]', col), false);
+  assert.throws(() => parse('{"a":1,"a":2}', col));
+});
+
+test("日付と時刻を別々に検証して無効な値を受け付けない", () => {
+  assert.equal(parse("2024-02-29", { type: "date" }), "2024-02-29");
+  assert.throws(() => parse("2026-02-29", { type: "date" }));
+  assert.equal(parse("07:31", { type: "time" }), "07:31:00");
+  assert.throws(() => parse("24:00", { type: "time" }));
+  assert.ok(equal("07:31:00.000", "07:31", { type: "time" }));
+});
+
+test("実列の単純CHECK境界を丸めず端点の可否まで検証する", () => {
+  const col = { type: "decimal", precision: 24, scale: 3,
+    minimum: "-20.500", minimum_inclusive: true,
+    maximum: "9007199254740993.123", maximum_inclusive: false };
+  assert.equal(parse("-20.500", col), "-20.500");
+  assert.equal(parse("9007199254740993.122", col), "9007199254740993.122");
+  assert.throws(() => parse("-20.501", col), /以上/);
+  assert.throws(() => parse("9007199254740993.123", col), /未満/);
+  assert.throws(() => parse("9007199254740993.124", col), /未満/);
+  assert.throws(() => parse("11", { type: "integer", maximum: "10", maximum_inclusive: true }), /以下/);
+});

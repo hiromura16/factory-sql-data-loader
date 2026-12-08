@@ -1094,9 +1094,16 @@ select {
 #editPreviewStart, #editedPreviewPlan { margin: 0.65rem 0; }
 .edited-preview-actions { align-items: end; margin-bottom: .75rem; }
 #editedPreviewGrid { max-height: 31rem; margin: .65rem 0; }
-#editedPreviewGrid td { min-width: 10rem; vertical-align: top; }
-#editedPreviewGrid th { position: sticky; top: 0; background: var(--panel); }
-#editedPreviewGrid td > input, #editedPreviewGrid td > select, #editedPreviewGrid textarea { width: 100%; }
+#editedPreviewGrid table { width: max-content; min-width: 100%; border-collapse: separate; border-spacing: 0; }
+#editedPreviewGrid td { min-width: 14rem; max-width: 20rem; vertical-align: top; white-space: normal; overflow-wrap: anywhere; }
+#editedPreviewGrid th { position: sticky; top: 0; z-index: 2; background: var(--panel); }
+#editedPreviewGrid tr > :first-child { position: sticky; left: 0; min-width: 7.5rem; max-width: 8rem; background: var(--panel); }
+#editedPreviewGrid td:first-child { z-index: 1; }
+#editedPreviewGrid th:first-child { z-index: 3; }
+.edited-preview-cell { display: flex; flex-direction: column; align-items: flex-start; gap: .35rem; }
+#editedPreviewGrid .edited-preview-value { display: block; width: 100%; min-width: 13rem; box-sizing: border-box; scroll-margin-inline-start: 8rem; }
+#editedPreviewGrid .edited-preview-value:disabled { opacity: .6; }
+#editedPreviewGrid .edited-preview-null { white-space: nowrap; }
 #editedPreviewGrid td small { display: block; white-space: normal; margin: .3rem 0; }
 .edited-preview-null { display: inline-flex; align-items: center; gap: .3rem; }
 .edited-preview-null input { width: auto; }

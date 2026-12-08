@@ -38,6 +38,11 @@ PLAN_SECONDS = 120
 MAX_PENDING = 64
 MAX_BYTES = 128 * 1024
 MAX_EDIT_ROWS = 100
+# アプリ自身が管理する予約名。一般列の id / record_key は実主キー等でなければ許可する。
+INTERNAL_COLUMNS = frozenset({
+    "runid", "runkey", "jobid", "historyid", "internalid", "systemid",
+    "connectionid", "connectionrevision", "profileid", "profilerevision",
+})
 PRIVATE_COLUMN = re.compile(
     r"password|passwd|credential|secret|token|privatekey|apikey|accesskey|"
     r"connectionstring|authorization|sessionid|cookie",
@@ -253,7 +258,10 @@ def locked_reason(name, primary, column=None):
     """実際の主キー・自動生成列と、機微情報を保護する。"""
     if primary:
         return "主キーのため変更できません"
-    if PRIVATE_COLUMN.search(re.sub(r"[^a-z0-9]", "", name.casefold())):
+    flat = re.sub(r"[^a-z0-9]", "", name.casefold())
+    if flat in INTERNAL_COLUMNS:
+        return "内部管理列のため変更できません"
+    if PRIVATE_COLUMN.search(flat):
         return "機微情報のため表示・変更できません"
     if column is not None and (
         column.identity is not None
@@ -295,6 +303,12 @@ def descriptor(field, spec, column=None):
         "nullable": not primary and (column is None or column.nullable),
         "reason": reason,
     }
+    if column is not None and kind == "decimal" and not reason:
+        precision, scale = decimal_layout(field, column.type)
+        if not 0 <= scale <= precision <= 100:
+            public.update(locked=True, reason="この固定小数の精度・小数桁数は編集対象外です")
+        else:
+            public.update(precision=precision, scale=scale)
     if kind == "choice" and not reason:
         values = (
             resolve(field.choices, spec.parameters)
@@ -316,6 +330,119 @@ def descriptor(field, spec, column=None):
         else:
             public["choices"] = values
     return public
+
+
+def decimal_layout(field, db_type):
+    """実際のDB列を優先し、宣言のない桁数だけ生成列定義を使う。"""
+    precision = getattr(db_type, "precision", None) or field.precision
+    scale = getattr(db_type, "scale", None)
+    return precision, field.scale if scale is None else scale
+
+
+def same_value(before, after, kind):
+    """精度を落とさず、DBへ書く前に同値の変更を除外する。"""
+    if before is None or after is None:
+        return before is after
+    if kind in {"decimal", "number", "integer"}:
+        return Decimal(str(before)) == Decimal(str(after))
+    if kind == "datetime":
+        def stamp(value):
+            parsed = datetime.fromisoformat(value)
+            return parsed if parsed.utcoffset() is not None else parsed.replace(tzinfo=timezone.utc)
+        return stamp(before) == stamp(after)
+    if kind == "time":
+        return time.fromisoformat(before) == time.fromisoformat(after)
+    if kind == "json":
+        def compare(a, b):
+            # PythonのTrue == 1はJSONの型として異なる。
+            numeric = (int, Decimal)
+            if type(a) in numeric and type(b) in numeric:
+                return a == b
+            if type(a) is not type(b):
+                return False
+            if isinstance(a, dict):
+                return a.keys() == b.keys() and all(compare(a[k], b[k]) for k in a)
+            if isinstance(a, list):
+                return len(a) == len(b) and all(compare(x, y) for x, y in zip(a, b))
+            return a == b
+        return compare(json_text(before), json_text(after))
+    return compact(before) == compact(after)
+
+
+# 実DBのCHECKから単一列と数値リテラルの比較だけを読み取る。
+# 関数、キャスト、OR、式や文字列は評価せず、DB内の制約に任せる。
+_CHECK_IDENTIFIER = r'[A-Za-z_][A-Za-z_0-9]*'
+_CHECK_NAME = rf'(?:{_CHECK_IDENTIFIER}|"{_CHECK_IDENTIFIER}"|\[{_CHECK_IDENTIFIER}\]|\x60{_CHECK_IDENTIFIER}\x60)'
+_CHECK_NUMBER = r'([+-]?[0-9]{1,80}(?:\.[0-9]{1,80})?)'
+_CHECK_DIRECT = re.compile(rf'({_CHECK_NAME})\s*(>=|<=|>|<)\s*{_CHECK_NUMBER}')
+_CHECK_REVERSE = re.compile(rf'{_CHECK_NUMBER}\s*(>=|<=|>|<)\s*({_CHECK_NAME})')
+_CHECK_BETWEEN = re.compile(
+    rf'({_CHECK_NAME})\s+BETWEEN\s+{_CHECK_NUMBER}\s+AND\s+{_CHECK_NUMBER}', re.IGNORECASE
+)
+
+
+def checked_numeric_bounds(column_name, checks):
+    """反映済みの単純CHECKのうち、同じ列への最も厳しい上下限を返す。"""
+    def is_same(name):
+        if name[0] in '"[\x60':
+            return name[1:-1] == column_name
+        return name.casefold() == column_name.casefold()
+
+    def intersect(result, direction, operator, number):
+        val = Decimal(number)
+        inclusive = len(operator) == 2
+        current = result.get(direction)
+        if current is None or (
+            val > current[0] if direction == "minimum" else val < current[0]
+        ) or (val == current[0] and not inclusive):
+            result[direction] = (val, inclusive)
+
+    limits = {}
+    for check in checks:
+        if len(check) > 1024:
+            continue
+        # 反映時にDBが比較式全体や数値を括弧で囲む場合がある。
+        flat = re.sub(r'\(\s*([+-]?[0-9]+(?:\.[0-9]+)?)\s*\)', r'\1', check).strip()
+        between = _CHECK_BETWEEN.fullmatch(flat.strip('() ').strip())
+        if between and is_same(between[1]):
+            intersect(limits, "minimum", ">=", between[2])
+            intersect(limits, "maximum", "<=", between[3])
+            continue
+        clauses = re.split(r'\s+AND\s+', flat, flags=re.IGNORECASE)
+        found = []
+        for clause in clauses:
+            clause = clause.strip().strip('() ').strip()
+            forward = _CHECK_DIRECT.fullmatch(clause)
+            reverse = _CHECK_REVERSE.fullmatch(clause)
+            if forward and is_same(forward[1]):
+                found.append((forward[2], forward[3]))
+            elif reverse and is_same(reverse[3]):
+                flip = {'<': '>', '>': '<'}
+                found.append((flip[reverse[2][0]] + reverse[2][1:], reverse[1]))
+            else:
+                found = []
+                break
+        for op, value in found:
+            intersect(limits, "minimum" if op[0] == ">" else "maximum", op, value)
+    public = {}
+    for key, (value, inclusive) in limits.items():
+        public[key] = str(value)
+        public[key + "_inclusive"] = inclusive
+    return public
+
+
+def enforce_numeric_bounds(number, meta):
+    """許可された実列の範囲から外れた値をDB実行前に拒否する。"""
+    if "minimum" in meta and (
+        number < Decimal(meta["minimum"])
+        or number == Decimal(meta["minimum"]) and not meta["minimum_inclusive"]
+    ):
+        raise ValueError
+    if "maximum" in meta and (
+        number > Decimal(meta["maximum"])
+        or number == Decimal(meta["maximum"]) and not meta["maximum_inclusive"]
+    ):
+        raise ValueError
 
 
 def _typed(value, field, meta, column, dialect):
@@ -342,6 +469,7 @@ def _typed(value, field, meta, column, dialect):
         number = int(value)
         if not -(2**63) <= number < 2**63:
             raise ValueError
+        enforce_numeric_bounds(Decimal(number), meta)
         return number
     if kind in {"decimal", "number"}:
         if type(value) not in {str, int, float} or len(str(value)) > 100:
@@ -353,15 +481,16 @@ def _typed(value, field, meta, column, dialect):
             converted = float(number)
             if not math.isfinite(converted):
                 raise ValueError
+            # FLOATで実際にSQLへ送る値を検証する。
+            enforce_numeric_bounds(Decimal(str(converted)), meta)
             return converted
-        precision = getattr(t, "precision", None) or field.precision
-        scale = getattr(t, "scale", None)
-        scale = field.scale if scale is None else scale
+        precision, scale = decimal_layout(field, t)
         with localcontext() as context:
             context.prec = 100
             quantized = number.quantize(Decimal(1).scaleb(-scale))
         if quantized != number or len(quantized.as_tuple().digits) > precision:
             raise ValueError
+        enforce_numeric_bounds(quantized, meta)
         return quantized
     if kind == "json":
         parsed = json_text(value)
@@ -486,6 +615,7 @@ def open_target(conn, profile, preview):
             != "innodb"
         ):
             fail(422, "全件ロールバック可能なInnoDBの表を指定してください")
+    checks = tuple(sorted(str(c.sqltext) for c in table.constraints if isinstance(c, sa.CheckConstraint)))
     mapping = {}
     meta = {}
     for key, field in preview.fields.items():
@@ -495,6 +625,8 @@ def open_target(conn, profile, preview):
         column = candidates[0]
         mapping[key] = column.name
         meta[key] = descriptor(field, preview.spec, column)
+        if isinstance(column.type, (sa.Numeric, sa.Integer)) and not meta[key]["locked"]:
+            meta[key].update(checked_numeric_bounds(column.name, checks))
     primary = set(table.primary_key.columns.keys())
     if not primary or primary != {mapping[key] for key in preview.keys}:
         fail(422, "複合主キーを含むすべての実主キーを、生成項目で指定してください")
@@ -509,7 +641,7 @@ def open_target(conn, profile, preview):
             default_signature(c.server_default),
         )
         for c in table.columns
-    )
+    ), checks
     return table, mapping, meta, target_database(conn, profile), signature
 
 
@@ -925,7 +1057,11 @@ class EditService:
                 previous = before.get(k)
                 if entry["type"] not in {"json", "choice"}:
                     previous = screen_value(previous)
-                if compact(previous) != compact(rendered):
+                try:
+                    unchanged = same_value(previous, rendered, entry["type"])
+                except (ValueError, TypeError, ArithmeticError, RecursionError):
+                    fail(422, f"{k} の既存値が実列型と一致しません")
+                if not unchanged:
                     bound[b.mapping[k]] = converted
                     changes[k] = {"before": previous, "after": rendered}
             if not changes:
