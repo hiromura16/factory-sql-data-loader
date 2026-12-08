@@ -33,6 +33,7 @@ async function main() {
 import database
 from config import ConnectionProfile, RunSpec
 import os, sqlite3, sys
+import sqlalchemy as sa
 from pathlib import Path
 sys.path.insert(0, "tests")
 from conftest import Context
@@ -43,7 +44,12 @@ spec = spec.model_copy(update={"fields": [
     field.model_copy(update={"data_type": "decimal", "precision": 9, "scale": 3})
     if field.name == "value" else field for field in spec.fields
 ]})
-database.prepare_table(profile, spec)
+table = database.table_definition(spec)
+table.append_constraint(sa.CheckConstraint("value >= -25.500 AND value < 95.000"))
+engine = database.engine_for(profile)
+with engine.begin() as conn:
+    table.metadata.create_all(conn)
+engine.dispose()
 database.handle(spec, Context(), profile, None)
 with sqlite3.connect(Path(os.environ["SQLITE_ROOT"]) / "demo.sqlite3") as conn:
     conn.execute("UPDATE sample_records SET value = ? WHERE sequence_no = ?", (66.937, 16))
@@ -134,11 +140,13 @@ with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as conn:
     assert.ok(geometry.width >= 180 && geometry.usable && geometry.aboveToggle && geometry.sticky, JSON.stringify(geometry));
     await field.press("Tab");
     assert.equal(await toggle.evaluate((node) => node === document.activeElement), true);
-    for (const invalid of ["", "NaN", "Infinity", "1.0001", "1000000"]) {
+    for (const invalid of ["", "NaN", "Infinity", "1.0001", "1000000", "-25.501", "95.000"]) {
       await field.fill(invalid);
       assert.equal(await field.getAttribute("aria-invalid"), "true", invalid);
       assert.ok(await page.locator("#editedPreviewPlan").isDisabled());
     }
+    await field.fill("-25.500");
+    assert.equal(await field.getAttribute("aria-invalid"), "false");
     await field.fill("66.9370");
     assert.equal(await field.getAttribute("aria-invalid"), "false");
     assert.ok(await page.locator("#editedPreviewPlan").isDisabled());

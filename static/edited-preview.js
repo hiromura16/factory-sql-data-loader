@@ -147,6 +147,38 @@
     return (sign === "-" && /[1-9]/.test(integer + significantFraction) ? "-" : "") + integer + suffix;
   }
 
+  // 小数・整数の境界をFloat64に丸めず、仮数の桁数と辞書順で比較する。
+  function decimalCompare(a, b) {
+    function parts(raw) {
+      if (raw === "0") return [0, 0n, ""];
+      const [coefficient, exponent] = raw.split("e");
+      const sign = coefficient.startsWith("-") ? -1 : 1;
+      const digits = coefficient.replace(/^-/, "");
+      return [sign, BigInt(exponent) + BigInt(digits.length), digits];
+    }
+    const [sa, ea, da] = parts(decimalKey(a)), [sb, eb, db] = parts(decimalKey(b));
+    if (sa !== sb) return sa < sb ? -1 : 1;
+    if (ea !== eb) return sa * (ea < eb ? -1 : 1);
+    const width = Math.max(da.length, db.length);
+    const x = da.padEnd(width, "0"), y = db.padEnd(width, "0");
+    return sa * (x === y ? 0 : x < y ? -1 : 1);
+  }
+
+  function checkNumericBounds(raw, column) {
+    if (column.minimum !== undefined) {
+      const compare = decimalCompare(raw, column.minimum);
+      if (compare < 0 || compare === 0 && column.minimum_inclusive === false) {
+        throw new Error(column.minimum + (column.minimum_inclusive ? " 以上" : " より大きい値") + "を入力してください。");
+      }
+    }
+    if (column.maximum !== undefined) {
+      const compare = decimalCompare(raw, column.maximum);
+      if (compare > 0 || compare === 0 && column.maximum_inclusive === false) {
+        throw new Error(column.maximum + (column.maximum_inclusive ? " 以下" : " 未満") + "を入力してください。");
+      }
+    }
+  }
+
   function valueFromInput(raw, column, unset = false) {
     if (unset) {
       if (!column.nullable) throw new Error("この列はNULLを許可しません。");
@@ -155,6 +187,7 @@
     switch (kind(column)) {
       case "integer":
         if (!/^[+-]?\d{1,128}$/.test(raw)) throw new Error("整数を入力してください。");
+        checkNumericBounds(raw, column);
         return raw;
       case "decimal":
         if (raw.length > 128 || !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d{1,4})?$/.test(raw)) {
@@ -166,6 +199,7 @@
         if (column.type === "number" && !Number.isFinite(Number(raw))) {
           throw new Error("この列に入力できる有限の数値を指定してください。");
         }
+        checkNumericBounds(raw, column);
         return raw;
       case "boolean":
         if (raw !== "true" && raw !== "false") throw new Error("true または false を選択してください。");

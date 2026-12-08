@@ -305,7 +305,10 @@ def descriptor(field, spec, column=None):
     }
     if column is not None and kind == "decimal" and not reason:
         precision, scale = decimal_layout(field, column.type)
-        public.update(precision=precision, scale=scale)
+        if not 0 <= scale <= precision <= 100:
+            public.update(locked=True, reason="この固定小数の精度・小数桁数は編集対象外です")
+        else:
+            public.update(precision=precision, scale=scale)
     if kind == "choice" and not reason:
         values = (
             resolve(field.choices, spec.parameters)
@@ -366,6 +369,82 @@ def same_value(before, after, kind):
     return compact(before) == compact(after)
 
 
+# 実DBのCHECKから単一列と数値リテラルの比較だけを読み取る。
+# 関数、キャスト、OR、式や文字列は評価せず、DB内の制約に任せる。
+_CHECK_IDENTIFIER = r'[A-Za-z_][A-Za-z_0-9]*'
+_CHECK_NAME = rf'(?:{_CHECK_IDENTIFIER}|"{_CHECK_IDENTIFIER}"|\[{_CHECK_IDENTIFIER}\]|\x60{_CHECK_IDENTIFIER}\x60)'
+_CHECK_NUMBER = r'([+-]?[0-9]{1,80}(?:\.[0-9]{1,80})?)'
+_CHECK_DIRECT = re.compile(rf'({_CHECK_NAME})\s*(>=|<=|>|<)\s*{_CHECK_NUMBER}')
+_CHECK_REVERSE = re.compile(rf'{_CHECK_NUMBER}\s*(>=|<=|>|<)\s*({_CHECK_NAME})')
+_CHECK_BETWEEN = re.compile(
+    rf'({_CHECK_NAME})\s+BETWEEN\s+{_CHECK_NUMBER}\s+AND\s+{_CHECK_NUMBER}', re.IGNORECASE
+)
+
+
+def checked_numeric_bounds(column_name, checks):
+    """反映済みの単純CHECKのうち、同じ列への最も厳しい上下限を返す。"""
+    def is_same(name):
+        if name[0] in '"[\x60':
+            return name[1:-1] == column_name
+        return name.casefold() == column_name.casefold()
+
+    def intersect(result, direction, operator, number):
+        val = Decimal(number)
+        inclusive = len(operator) == 2
+        current = result.get(direction)
+        if current is None or (
+            val > current[0] if direction == "minimum" else val < current[0]
+        ) or (val == current[0] and not inclusive):
+            result[direction] = (val, inclusive)
+
+    limits = {}
+    for check in checks:
+        if len(check) > 1024:
+            continue
+        # 反映時にDBが比較式全体や数値を括弧で囲む場合がある。
+        flat = re.sub(r'\(\s*([+-]?[0-9]+(?:\.[0-9]+)?)\s*\)', r'\1', check).strip()
+        between = _CHECK_BETWEEN.fullmatch(flat.strip('() ').strip())
+        if between and is_same(between[1]):
+            intersect(limits, "minimum", ">=", between[2])
+            intersect(limits, "maximum", "<=", between[3])
+            continue
+        clauses = re.split(r'\s+AND\s+', flat, flags=re.IGNORECASE)
+        found = []
+        for clause in clauses:
+            clause = clause.strip().strip('() ').strip()
+            forward = _CHECK_DIRECT.fullmatch(clause)
+            reverse = _CHECK_REVERSE.fullmatch(clause)
+            if forward and is_same(forward[1]):
+                found.append((forward[2], forward[3]))
+            elif reverse and is_same(reverse[3]):
+                flip = {'<': '>', '>': '<'}
+                found.append((flip[reverse[2][0]] + reverse[2][1:], reverse[1]))
+            else:
+                found = []
+                break
+        for op, value in found:
+            intersect(limits, "minimum" if op[0] == ">" else "maximum", op, value)
+    public = {}
+    for key, (value, inclusive) in limits.items():
+        public[key] = str(value)
+        public[key + "_inclusive"] = inclusive
+    return public
+
+
+def enforce_numeric_bounds(number, meta):
+    """許可された実列の範囲から外れた値をDB実行前に拒否する。"""
+    if "minimum" in meta and (
+        number < Decimal(meta["minimum"])
+        or number == Decimal(meta["minimum"]) and not meta["minimum_inclusive"]
+    ):
+        raise ValueError
+    if "maximum" in meta and (
+        number > Decimal(meta["maximum"])
+        or number == Decimal(meta["maximum"]) and not meta["maximum_inclusive"]
+    ):
+        raise ValueError
+
+
 def _typed(value, field, meta, column, dialect):
     """ブラウザー入力を型検査し、DBドライバーへ渡せる値だけに絞る。"""
     if value is None:
@@ -390,6 +469,7 @@ def _typed(value, field, meta, column, dialect):
         number = int(value)
         if not -(2**63) <= number < 2**63:
             raise ValueError
+        enforce_numeric_bounds(Decimal(number), meta)
         return number
     if kind in {"decimal", "number"}:
         if type(value) not in {str, int, float} or len(str(value)) > 100:
@@ -401,6 +481,8 @@ def _typed(value, field, meta, column, dialect):
             converted = float(number)
             if not math.isfinite(converted):
                 raise ValueError
+            # FLOATで実際にSQLへ送る値を検証する。
+            enforce_numeric_bounds(Decimal(str(converted)), meta)
             return converted
         precision, scale = decimal_layout(field, t)
         with localcontext() as context:
@@ -408,6 +490,7 @@ def _typed(value, field, meta, column, dialect):
             quantized = number.quantize(Decimal(1).scaleb(-scale))
         if quantized != number or len(quantized.as_tuple().digits) > precision:
             raise ValueError
+        enforce_numeric_bounds(quantized, meta)
         return quantized
     if kind == "json":
         parsed = json_text(value)
@@ -532,6 +615,7 @@ def open_target(conn, profile, preview):
             != "innodb"
         ):
             fail(422, "全件ロールバック可能なInnoDBの表を指定してください")
+    checks = tuple(sorted(str(c.sqltext) for c in table.constraints if isinstance(c, sa.CheckConstraint)))
     mapping = {}
     meta = {}
     for key, field in preview.fields.items():
@@ -541,6 +625,8 @@ def open_target(conn, profile, preview):
         column = candidates[0]
         mapping[key] = column.name
         meta[key] = descriptor(field, preview.spec, column)
+        if isinstance(column.type, (sa.Numeric, sa.Integer)) and not meta[key]["locked"]:
+            meta[key].update(checked_numeric_bounds(column.name, checks))
     primary = set(table.primary_key.columns.keys())
     if not primary or primary != {mapping[key] for key in preview.keys}:
         fail(422, "複合主キーを含むすべての実主キーを、生成項目で指定してください")
@@ -555,7 +641,7 @@ def open_target(conn, profile, preview):
             default_signature(c.server_default),
         )
         for c in table.columns
-    )
+    ), checks
     return table, mapping, meta, target_database(conn, profile), signature
 
 

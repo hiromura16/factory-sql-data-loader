@@ -81,3 +81,15 @@ test("日付と時刻を別々に検証して無効な値を受け付けない",
   assert.throws(() => parse("24:00", { type: "time" }));
   assert.ok(equal("07:31:00.000", "07:31", { type: "time" }));
 });
+
+test("実列の単純CHECK境界を丸めず端点の可否まで検証する", () => {
+  const col = { type: "decimal", precision: 24, scale: 3,
+    minimum: "-20.500", minimum_inclusive: true,
+    maximum: "9007199254740993.123", maximum_inclusive: false };
+  assert.equal(parse("-20.500", col), "-20.500");
+  assert.equal(parse("9007199254740993.122", col), "9007199254740993.122");
+  assert.throws(() => parse("-20.501", col), /以上/);
+  assert.throws(() => parse("9007199254740993.123", col), /未満/);
+  assert.throws(() => parse("9007199254740993.124", col), /未満/);
+  assert.throws(() => parse("11", { type: "integer", maximum: "10", maximum_inclusive: true }), /以下/);
+});

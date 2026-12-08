@@ -35,7 +35,7 @@ def sample(tmp_path, monkeypatch):
             """CREATE TABLE rows (
                 k INTEGER NOT NULL, part TEXT NOT NULL,
                 label TEXT NOT NULL CHECK (label != 'constraint-rejected'),
-                active BOOLEAN, observed DATETIME, quantity NUMERIC(9,3),
+                active BOOLEAN, observed DATETIME, quantity NUMERIC(9,3) CHECK (quantity >= -20.500 AND quantity < 95.000),
                 event_date DATE, clock_time TIME, payload JSON,
                 optional TEXT, job_id TEXT DEFAULT 'db-managed', value FLOAT,
                 api_token TEXT DEFAULT 'hidden-fixture-data',
@@ -546,3 +546,42 @@ def test_semantically_equal_typed_edits_do_not_write(sample):
     })])
     assert post(client, "plan", unchanged).status_code == 422
     assert state(db, "SELECT payload, quantity FROM rows ORDER BY k") == before
+
+def test_reflected_numeric_bounds_are_authoritative(sample):
+    client, db, spec = sample
+    before = state(db, "SELECT quantity FROM rows ORDER BY k")
+    receipt = baseline(client, preview(client, spec)["edit"])
+    column = next(c for c in receipt["columns"] if c["key"] == "quantity")
+    assert (column["minimum"], column["minimum_inclusive"]) == ("-20.500", True)
+    assert (column["maximum"], column["maximum_inclusive"]) == ("95.000", False)
+    for value in ("-20.501", "95.000", "95.001"):
+        assert post(client, "plan", payload(receipt, [(0, {"quantity": value})])).status_code == 422
+    operation = plan(client, receipt, [(0, {"quantity": "-20.500"})])
+    assert state(db, "SELECT quantity FROM rows ORDER BY k") == before
+    assert post(client, "execute", {"token": operation["token"]}).status_code == 200
+    assert state(db, "SELECT quantity FROM rows ORDER BY k") == [(-20.5,), (None,)]
+
+
+def test_reflected_checks_ignore_unrecognized_and_other_columns():
+    assert edits.checked_numeric_bounds("value", [
+        '"other" >= 200',
+        "value >= 7 OR value < -5",
+        "abs(value) <= 15",
+        "value BETWEEN -50 AND 100",
+        "[value] > (-20.5) AND (95.1 > [value])",
+        "value >= -20.5",
+    ]) == {
+        "minimum": "-20.5", "minimum_inclusive": False,
+        "maximum": "95.1", "maximum_inclusive": False,
+    }
+
+
+def test_nonstandard_reflected_decimal_scale_stays_read_only():
+    from config import FieldRule, RunSpec
+    field = FieldRule(name="value", data_type="decimal")
+    for scale in (-2, 21):
+        column = sa.Column("value", sa.Numeric(10, scale))
+        result = edits.descriptor(field, RunSpec(), column)
+        assert result["locked"]
+        assert "精度" in result["reason"]
+        assert "scale" not in result
