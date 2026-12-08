@@ -37,7 +37,7 @@ def sample(tmp_path, monkeypatch):
                 label TEXT NOT NULL CHECK (label != 'constraint-rejected'),
                 active BOOLEAN, observed DATETIME, quantity NUMERIC(9,3),
                 event_date DATE, clock_time TIME, payload JSON,
-                optional TEXT, job_id TEXT, value FLOAT,
+                optional TEXT, job_id TEXT DEFAULT 'db-managed', value FLOAT,
                 api_token TEXT DEFAULT 'hidden-fixture-data',
                 calculated INTEGER GENERATED ALWAYS AS (k + 1) VIRTUAL,
                 PRIMARY KEY(k,part)
@@ -251,18 +251,19 @@ def test_omitted_field_outside_the_sample_does_not_break_preview(sample, omitted
     assert "disabled_reason" in pv["edit"] and "preview_token" not in pv["edit"]
 
 
-def test_float_and_regular_non_key_id_columns_can_be_edited(sample):
+def test_float_and_regular_non_key_columns_can_be_edited_but_job_id_is_locked(sample):
     client, db, spec = sample
     receipt = baseline(client, preview(client, spec)["edit"])
     columns = {c["key"]: c for c in receipt["columns"]}
     assert not columns["value"]["locked"]
-    assert not columns["job_id"]["locked"]
-    changes = {"value": "87.25", "job_id": "renamed-job"}
+    assert columns["job_id"]["locked"]
+    assert post(client, "plan", payload(receipt, [(0, {"job_id": "not-allowed"})])).status_code == 422
+    changes = {"value": "87.25"}
     operation = plan(client, receipt, [(0, changes)])
-    assert operation["summary"]["update_columns"] == ["job_id", "value"]
+    assert operation["summary"]["update_columns"] == ["value"]
     assert post(client, "execute", {"token": operation["token"]}).status_code == 200
     assert state(db, "SELECT k, part, job_id, value, calculated FROM rows ORDER BY k") == [
-        (0, "one", "renamed-job", 87.25, 1),
+        (0, "one", "job-first", 87.25, 1),
         (1, "one", "job-second", None, 2),
     ]
 
@@ -407,7 +408,7 @@ def test_upsert_inserts_missing_update_never_does_and_races_stop(sample):
     result = post(client, "execute", {"token": operation["token"]})
     assert result.status_code == 200, result.json()
     assert result.json()["inserted"] == 1
-    assert len(state(db)) == 3 and state(db)[2][2:] == ("new value", 1, "generated-job")
+    assert len(state(db)) == 3 and state(db)[2][2:] == ("new value", 1, "db-managed")
     assert state(db, "SELECT api_token FROM rows WHERE k=2") == [("hidden-fixture-data",)]
     operation = plan(client, receipt, [(missing, {"label": "stale add"})], "upsert")
     assert post(client, "execute", {"token": operation["token"]}).status_code == 409
@@ -529,3 +530,19 @@ def test_column_bound_types():
         str(edits.typed("d65654fb-e483-4614-8c3b-d71d49f73e4d", name, meta, col))
         == "d65654fb-e483-4614-8c3b-d71d49f73e4d"
     )
+
+def test_semantically_equal_typed_edits_do_not_write(sample):
+    client, db, spec = sample
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute(
+            "UPDATE rows SET payload = ?, quantity = ? WHERE k = 0",
+            ('{"b":true,"a":9007199254740993}', "66.937"),
+        )
+    before = state(db, "SELECT payload, quantity FROM rows ORDER BY k")
+    receipt = baseline(client, preview(client, spec)["edit"])
+    unchanged = payload(receipt, [(0, {
+        "payload": '{"a":9007199254740993.0,"b":true}',
+        "quantity": "66.9370",
+    })])
+    assert post(client, "plan", unchanged).status_code == 422
+    assert state(db, "SELECT payload, quantity FROM rows ORDER BY k") == before

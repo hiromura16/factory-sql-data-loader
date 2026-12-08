@@ -43,34 +43,71 @@
     return value;
   }
 
-  // JSONの構造間の空白だけを除く。文字列内の空白・全数値の表記を保持する。
-  function compactJsonText(raw) {
-    return raw.replace(/"(?:[^"\\]|\\[\s\S])*"|[ \t\n\r]+/g, (token) =>
-      token.startsWith('"') ? token : "");
+  function decimalKey(value) {
+    const match = /^([+-]?)(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/i.exec(String(value));
+    if (!match) return String(value);
+    const [, sign, whole, fractional = "", exp = "0"] = match;
+    const trimmed = (whole + fractional).replace(/^0+/, "");
+    if (!trimmed) return "0";
+    const significant = trimmed.replace(/0+$/, "");
+    return (sign === "-" ? "-" : "") + significant + "e"
+      + (BigInt(exp) - BigInt(fractional.length) + BigInt(trimmed.length - significant.length));
+  }
+
+  // 数値をJS NumberにしないJSON比較。配列の順序は保持し、オブジェクトのキー順は無視する。
+  function jsonKey(raw) {
+    if (new TextEncoder().encode(raw).length > 128 * 1024) throw new Error("JSONが長すぎます。");
+    JSON.parse(raw); // ここでは構文だけ検証する。
+    const tokens = raw.match(/"(?:[^"\\]|\\[\s\S])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null|[{}\[\],:]/g);
+    let i = 0;
+    function read() {
+      const token = tokens[i++];
+      if (token === "{") {
+        const entries = new Map();
+        while (tokens[i] !== "}") {
+          const key = JSON.parse(tokens[i++]);
+          if (entries.has(key)) throw new Error("重複するJSONキーがあります。");
+          i++; // :
+          entries.set(key, read());
+          if (tokens[i] === ",") i++;
+        }
+        i++;
+        return ["object", [...entries].sort(([x], [y]) => x === y ? 0 : x < y ? -1 : 1)];
+      }
+      if (token === "[") {
+        const entries = [];
+        while (tokens[i] !== "]") {
+          entries.push(read());
+          if (tokens[i] === ",") i++;
+        }
+        i++;
+        return ["array", entries];
+      }
+      if (token.startsWith('"')) return ["string", JSON.parse(token)];
+      if (/^-?\d/.test(token)) return ["number", decimalKey(token)];
+      return ["literal", token];
+    }
+    return JSON.stringify(read());
   }
 
   function equal(a, b, column) {
     const type = kind(column);
     if (type === "json" && typeof a === "string" && typeof b === "string") {
-      return compactJsonText(a) === compactJsonText(b);
+      try { return jsonKey(a) === jsonKey(b); } catch { return false; }
     }
     if (a !== null && a !== undefined && b !== null && b !== undefined) {
       if (type === "integer") {
         try { return BigInt(a) === BigInt(b); } catch { return false; }
       }
       if (type === "decimal") {
-        // 数値の同値比較にも IEEE 754 の丸めを使わない。
-        const normalize = (value) => {
-          const match = /^([+-]?)(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/i.exec(String(value));
-          if (!match) return String(value);
-          const [, sign, whole, fractional = "", exp = "0"] = match;
-          const trimmed = (whole + fractional).replace(/^0+/, "");
-          if (!trimmed) return "0";
-          const significant = trimmed.replace(/0+$/, "");
-          return (sign === "-" ? "-" : "") + significant + "e"
-            + (BigInt(exp) - BigInt(fractional.length) + BigInt(trimmed.length - significant.length));
+        return decimalKey(a) === decimalKey(b);
+      }
+      if (type === "time") {
+        const timeKey = (value) => {
+          const [whole, fraction = ""] = String(value).split(".");
+          return (whole.length === 5 ? whole + ":00" : whole) + "." + fraction.replace(/0+$/, "");
         };
-        return normalize(a) === normalize(b);
+        return timeKey(a) === timeKey(b);
       }
       if (type === "datetime") {
         const iso = (value) => {
@@ -88,6 +125,28 @@
     return JSON.stringify(canonical(a)) === JSON.stringify(canonical(b));
   }
 
+  // 固定小数を整数桁と小数桁で扱い、Numberへ変換せず精度と桁数を検査する。
+  function fixedDecimal(raw, column) {
+    const match = /^([+-]?)(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/i.exec(String(raw));
+    if (!match) return null;
+    const [, sign, whole, fraction = "", exp = "0"] = match;
+    if (!whole && !fraction) return null;
+    const exponent = Number(exp);
+    if (!Number.isInteger(exponent) || Math.abs(exponent) > 300) return null;
+    let digits = whole + fraction;
+    let point = whole.length + exponent;
+    if (point < 0) { digits = "0".repeat(-point) + digits; point = 0; }
+    if (point > digits.length) digits = digits.padEnd(point, "0");
+    const integer = digits.slice(0, point).replace(/^0+/, "") || "0";
+    const fractional = digits.slice(point);
+    const significantFraction = fractional.replace(/0+$/, "");
+    const integerLength = integer === "0" ? 0 : integer.length;
+    if (significantFraction.length > column.scale
+      || integerLength + column.scale > column.precision) return null;
+    const suffix = column.scale ? "." + fractional.slice(0, column.scale).padEnd(column.scale, "0") : "";
+    return (sign === "-" && /[1-9]/.test(integer + significantFraction) ? "-" : "") + integer + suffix;
+  }
+
   function valueFromInput(raw, column, unset = false) {
     if (unset) {
       if (!column.nullable) throw new Error("この列はNULLを許可しません。");
@@ -100,6 +159,12 @@
       case "decimal":
         if (raw.length > 128 || !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d{1,4})?$/.test(raw)) {
           throw new Error("小数または数値を入力してください。");
+        }
+        if (Number.isInteger(column.scale) && fixedDecimal(raw, column) === null) {
+          throw new Error("この列の精度 " + column.precision + " 桁・小数 " + column.scale + " 桁の範囲で入力してください。");
+        }
+        if (column.type === "number" && !Number.isFinite(Number(raw))) {
+          throw new Error("この列に入力できる有限の数値を指定してください。");
         }
         return raw;
       case "boolean":
@@ -131,7 +196,7 @@
         return column.choices[Number(raw)];
       case "json":
         // パーサーは構文確認にだけ使う。Number化した結果は読み取らず送信しない。
-        try { JSON.parse(raw); } catch { throw new Error("JSONの構文を確認してください。"); }
+        try { jsonKey(raw); } catch { throw new Error("JSONの構文と重複キーを確認してください。"); }
         return raw;
       default: return raw;
     }
@@ -141,7 +206,11 @@
   function inputFromValue(value, column) {
     if (value === null || value === undefined) return "";
     const type = kind(column);
-    if (type === "choice") return String(column.choices.findIndex((item) => equal(item, value, { type: "json" })));
+    if (type === "choice") {
+      const key = JSON.stringify(canonical(value));
+      const index = column.choices.findIndex((item) => JSON.stringify(canonical(item)) === key);
+      return index >= 0 ? String(index) : "";
+    }
     if (type === "json") return typeof value === "string" ? value : "";
     if (type === "datetime") {
       const stamp = String(value).trim().replace(" ", "T");
@@ -151,10 +220,14 @@
       if (!Number.isFinite(d.getTime())) return stamp;
       return localDateText(d) + (match[2] ? "." + match[2] : "");
     }
-    return String(value);
+    return (Number.isInteger(column.scale) ? fixedDecimal(value, column) : null) ?? String(value);
   }
 
-  function shown(value) {
+  function shown(value, column) {
+    if (value !== null && value !== undefined && Number.isInteger(column?.scale)) {
+      const fixed = fixedDecimal(value, column);
+      if (fixed !== null) return fixed;
+    }
     if (value === undefined) return "〈取得なし〉";
     if (value === null) return "NULL";
     return typeof value === "string" ? value || "〈空文字〉" : JSON.stringify(value);
@@ -452,14 +525,14 @@
         const invalid = Boolean(issue || selected?.invalid);
         cell.classList.toggle("edited-preview-changed", Boolean(selected));
         input.setAttribute("aria-invalid", String(invalid));
-        message.textContent = issue || (invalid ? "この入力を確認してください。" : selected ? "変更あり" : "");
+        message.textContent = issue || (invalid ? "この入力を確認してください。" : selected ? "変更あり：" + shown(original, column) + " → " + shown(selected.value, column) : "");
         message.className = invalid ? "error" : "muted";
         undo.hidden = !selected;
         if (type === "json") {
-          sent.textContent = "入力したJSONテキストをそのまま確認に渡します。SQL NULLは上のチェック欄で指定します。";
+          sent.textContent = "入力したJSONテキストをそのまま確認に渡します。" + (nullInput ? " SQL NULLは「NULLにする」で指定します。" : " この列はSQL NULLを許可しません。");
         }
         if (type === "datetime") {
-          const value = selected?.value ?? original;
+          const value = selected && !invalid ? selected.value : original;
           sent.textContent = "画面: " + zone + " ／ 送信予定 UTC: "
             + (invalid ? "〈入力を確認〉" : shown(value));
         }
@@ -467,13 +540,18 @@
       input.addEventListener("input", () => sync(change(row, column, input.value, nullInput?.checked ?? false)));
       // 選択・日付の UA が change だけを通知する場合も扱う。
       input.addEventListener("change", () => sync(change(row, column, input.value, nullInput?.checked ?? false)));
+      // 値入力は常に先頭に配置し、NULL操作と別の行に置く。
+      const layout = el("div", { class: "edited-preview-cell" });
+      input.classList.add("edited-preview-value");
+      layout.append(input);
       if (nullInput) {
         nullInput.addEventListener("change", () => sync(change(row, column, input.value, nullInput.checked)));
         const labelNode = el("label", { class: "edited-preview-null" });
-        labelNode.append(nullInput, document.createTextNode(" NULL"));
-        cell.append(labelNode);
+        labelNode.append(nullInput, document.createTextNode(" NULLにする"));
+        layout.append(labelNode);
       }
-      cell.append(input, message, sent, undo);
+      layout.append(message, sent, undo);
+      cell.append(layout);
       sync();
     }
 

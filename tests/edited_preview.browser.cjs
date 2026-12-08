@@ -12,10 +12,16 @@ const columns = [
   { key: "last_seen", type: "datetime", nullable: true },
   { key: "memo", type: "string", nullable: true },
   { key: "details", type: "json", nullable: true },
+  { key: "rank", type: "integer", nullable: false },
+  { key: "work_day", type: "date", nullable: false },
+  { key: "clock_time", type: "time", nullable: false },
+  { key: "public_uuid", type: "uuid", nullable: false },
+  { key: "category", type: "choice", choices: ["a", "b"], nullable: false },
 ];
 const values = { logger_id: "SYNTH-01", site_id: 10, job_id: "internal", logger_name: "見本",
   threshold: "0.1250", enabled: true, last_seen: "2026-11-27T00:00:00Z", memo: "旧値",
-  details: '{"sample":1}' };
+  details: '{"sample":1}', rank: "5", work_day: "2026-01-01", clock_time: "09:45:00",
+  public_uuid: "00000000-0000-4000-8000-000000000001", category: "a" };
 
 async function main() {
   const url = process.argv[2];
@@ -90,6 +96,22 @@ async function main() {
     assert.equal(await page.getByLabel("site_id（行 1）", { exact: true }).count(), 0);
     assert.equal(await page.getByLabel("job_id（行 1）", { exact: true }).count(), 0);
     assert.equal(await at("logger_name").inputValue(), "実DB旧値");
+    // 型ごとの実DOM入力を確認し、このシナリオの既存差分に影響させず元へ戻す。
+    const controls = [
+      ["rank", "13"], ["work_day", "2026-12-08"], ["clock_time", "18:01"],
+      ["public_uuid", "00000000-0000-4000-8000-000000000002"], ["category", "1"],
+    ];
+    for (const [key, value] of controls) {
+      const control = at(key);
+      const initial = await control.inputValue();
+      assert.ok(initial);
+      if (key === "category") await control.selectOption(value);
+      else await control.fill(value);
+      assert.equal(await control.getAttribute("aria-invalid"), "false");
+      assert.equal(await page.getByLabel(key + "（行 1）をNULLにする", { exact: true }).count(), 0);
+      await page.getByRole("button", { name: key + "（行 1）の変更を元に戻す" }).click();
+      assert.equal(await control.inputValue(), initial);
+    }
     await at("logger_name").fill("変更テスト");
     await at("threshold").fill("bad");
     assert.equal(await page.locator("#editedPreviewPlan").isDisabled(), true);

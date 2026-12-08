@@ -38,6 +38,11 @@ PLAN_SECONDS = 120
 MAX_PENDING = 64
 MAX_BYTES = 128 * 1024
 MAX_EDIT_ROWS = 100
+# アプリ自身が管理する予約名。一般列の id / record_key は実主キー等でなければ許可する。
+INTERNAL_COLUMNS = frozenset({
+    "runid", "runkey", "jobid", "historyid", "internalid", "systemid",
+    "connectionid", "connectionrevision", "profileid", "profilerevision",
+})
 PRIVATE_COLUMN = re.compile(
     r"password|passwd|credential|secret|token|privatekey|apikey|accesskey|"
     r"connectionstring|authorization|sessionid|cookie",
@@ -253,7 +258,10 @@ def locked_reason(name, primary, column=None):
     """実際の主キー・自動生成列と、機微情報を保護する。"""
     if primary:
         return "主キーのため変更できません"
-    if PRIVATE_COLUMN.search(re.sub(r"[^a-z0-9]", "", name.casefold())):
+    flat = re.sub(r"[^a-z0-9]", "", name.casefold())
+    if flat in INTERNAL_COLUMNS:
+        return "内部管理列のため変更できません"
+    if PRIVATE_COLUMN.search(flat):
         return "機微情報のため表示・変更できません"
     if column is not None and (
         column.identity is not None
@@ -295,6 +303,9 @@ def descriptor(field, spec, column=None):
         "nullable": not primary and (column is None or column.nullable),
         "reason": reason,
     }
+    if column is not None and kind == "decimal" and not reason:
+        precision, scale = decimal_layout(field, column.type)
+        public.update(precision=precision, scale=scale)
     if kind == "choice" and not reason:
         values = (
             resolve(field.choices, spec.parameters)
@@ -316,6 +327,43 @@ def descriptor(field, spec, column=None):
         else:
             public["choices"] = values
     return public
+
+
+def decimal_layout(field, db_type):
+    """実際のDB列を優先し、宣言のない桁数だけ生成列定義を使う。"""
+    precision = getattr(db_type, "precision", None) or field.precision
+    scale = getattr(db_type, "scale", None)
+    return precision, field.scale if scale is None else scale
+
+
+def same_value(before, after, kind):
+    """精度を落とさず、DBへ書く前に同値の変更を除外する。"""
+    if before is None or after is None:
+        return before is after
+    if kind in {"decimal", "number", "integer"}:
+        return Decimal(str(before)) == Decimal(str(after))
+    if kind == "datetime":
+        def stamp(value):
+            parsed = datetime.fromisoformat(value)
+            return parsed if parsed.utcoffset() is not None else parsed.replace(tzinfo=timezone.utc)
+        return stamp(before) == stamp(after)
+    if kind == "time":
+        return time.fromisoformat(before) == time.fromisoformat(after)
+    if kind == "json":
+        def compare(a, b):
+            # PythonのTrue == 1はJSONの型として異なる。
+            numeric = (int, Decimal)
+            if type(a) in numeric and type(b) in numeric:
+                return a == b
+            if type(a) is not type(b):
+                return False
+            if isinstance(a, dict):
+                return a.keys() == b.keys() and all(compare(a[k], b[k]) for k in a)
+            if isinstance(a, list):
+                return len(a) == len(b) and all(compare(x, y) for x, y in zip(a, b))
+            return a == b
+        return compare(json_text(before), json_text(after))
+    return compact(before) == compact(after)
 
 
 def _typed(value, field, meta, column, dialect):
@@ -354,9 +402,7 @@ def _typed(value, field, meta, column, dialect):
             if not math.isfinite(converted):
                 raise ValueError
             return converted
-        precision = getattr(t, "precision", None) or field.precision
-        scale = getattr(t, "scale", None)
-        scale = field.scale if scale is None else scale
+        precision, scale = decimal_layout(field, t)
         with localcontext() as context:
             context.prec = 100
             quantized = number.quantize(Decimal(1).scaleb(-scale))
@@ -925,7 +971,11 @@ class EditService:
                 previous = before.get(k)
                 if entry["type"] not in {"json", "choice"}:
                     previous = screen_value(previous)
-                if compact(previous) != compact(rendered):
+                try:
+                    unchanged = same_value(previous, rendered, entry["type"])
+                except (ValueError, TypeError, ArithmeticError, RecursionError):
+                    fail(422, f"{k} の既存値が実列型と一致しません")
+                if not unchanged:
                     bound[b.mapping[k]] = converted
                     changes[k] = {"before": previous, "after": rendered}
             if not changes:
